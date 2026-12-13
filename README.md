@@ -9,19 +9,22 @@ There is nothing to install and no zip to unpack.
 
 | Model | View | Good for |
 |---|---|---|
-| **Axisymmetric (r–z)** | radius–height slice, mirrored about the axis | tornado-like vortices, swirl ratio (one-celled vs two-celled), corner flow, vortex spin-down, rotating thermals, mesocyclone-scale spin-up |
-| **2D horizontal (x–y)** | top-down vorticity | multiple-vortex breakdown, polygonal eyewalls, vortex merger, β-drift, shear-zone (QLCS/gust-front) rollup, 2D turbulence |
+| **Axisymmetric (r–z)**, fast | radius–height slice, mirrored about the axis | tornado-like vortices, swirl ratio (one-celled vs two-celled), corner flow, vortex spin-down, rotating thermals |
+| **Full 3D (x–y–z)**, slower | horizontal or vertical slices at any position | non-axisymmetric behavior: vortex tilt, translating vortices, multiple-vortex breakdown at high swirl, thermals in 3D |
 
 **Axisymmetric:** dry Boussinesq flow in a closed rotating cylinder. Prognostic tangential
 wind `v`, azimuthal vorticity `η`, buoyancy `b` and a tracer; the meridional streamfunction
 ψ is solved every stage. Forcing is a warm bubble, a steady Fiedler-type buoyancy column,
 or an initial Rankine or Lamb–Oseen vortex.
 
-**2D horizontal:** barotropic vorticity equation on a doubly periodic grid with an FFT
-Poisson solver, optional β-plane, linear drag, viscosity and 6th-order hyperdiffusion.
+**Full 3D:** dry Boussinesq, incompressible flow on a staggered C-grid like CM1's, periodic
+in x and y with a rigid ground and lid. Each Runge–Kutta stage ends with a pressure
+projection (FFT in x and y, tridiagonal in z). Same forcing options as the r–z model, plus a
+base wind U(z) that makes the vortex translate and random noise to break the symmetry.
+Grids run from 32×32×24 (real time) to 128×128×48 (slow).
 
-Both models use 3-stage Runge–Kutta time stepping with an adaptive time step (as CM1 does)
-and a choice of advection schemes (5th/3rd-order upwind, 2nd-order centered, Arakawa).
+Both models use 3-stage Runge–Kutta time stepping with an adaptive time step (as CM1 does),
+5th/3rd-order upwind advection and optional 6th-order hyperdiffusion.
 
 ### CM1-style settings
 
@@ -32,31 +35,40 @@ Presets load sensible combinations; any change after that marks the run "Custom"
 
 ## Outputs
 
-- **Live field plots:** v, u, w, speed, vertical and horizontal vorticity, pressure
-  perturbation, θ′, angular momentum, eddy viscosity, tracer and ψ (2D: ζ, speed, u, v, p′,
-  Okubo–Weiss, ψ, tracer), with streamlines, wind vectors and the vortex track
-- **Time series:** max wind, min pressure, max up/downdraft, radius of max wind, energy, and more
-- **Profiles:** radial and vertical profiles (r–z) or azimuthal means about the vortex center (2D)
-- **NetCDF (.nc):** every saved frame (interval = `tapfrq`), CF-style, time as the unlimited
-  record dimension. Every setting is stored as a `param_*` global attribute.
-- **3D NetCDF (.nc)** (r–z model): the solution swept around the axis onto an x–y–z grid with
-  Cartesian winds, for volume rendering, isosurfaces and 3D streamlines
+- **Live field plots:** winds, speed, vertical vorticity, pressure perturbation, θ′, eddy
+  viscosity and tracer (plus azimuthal vorticity, angular momentum and ψ in r–z), with
+  contours, wind vectors and the vortex track. In 3D, pick a horizontal slice at any height
+  or a vertical x–z / y–z slice, optionally through the vortex center.
+- **Time series:** max wind, min pressure, max vertical vorticity, max up/downdraft, energy,
+  vortex position, and more
+- **Profiles:** radial and vertical profiles (r–z) or azimuthal means about the vortex center
+  at any height (3D)
+- **3D NetCDF (.nc):** always 3D, with dimensions `(time, z, y, x)` and time as the unlimited
+  record dimension, so VisIt's Slice operator works on it. The 3D model writes its own grid;
+  the r–z model is swept around the axis onto an x–y–z grid with Cartesian winds `u`, `v`.
+  Every saved frame (interval = `tapfrq`) by default; every setting is stored as a
+  `param_*` global attribute.
 - **CSV** time series, **PNG** of the current plot, and settings save/load as **JSON**
 
 ### Opening the .nc files
 
-- **VisIt:** File → Open the .nc file; add a Pseudocolor plot. For the 3D file, make a vector
-  expression `{u, v, w}` for Streamline plots, or use Volume / Contour on `speed` or `zvort`.
+- **VisIt:** File → Open the .nc file. Add → Pseudocolor → a variable (e.g. `zvort`), then
+  Operators → Slicing → **Slice**: normal Z for a horizontal cut, X or Y for a vertical cut,
+  and set the origin. Draw, and use the time slider. Also try Contour (isosurfaces), Volume,
+  and Streamline with the vector expression `{u, v, w}` (r–z file) or
+  `{uinterp, vinterp, winterp}` (3D model file).
 - **ParaView:** open with the *NetCDF CF Reader*, Apply, then Slice, Contour, Stream Tracer.
-- **Panoply / ncview:** quick 2D looks.
-- **Python:** `xarray.open_dataset("vortexlab_axi_....nc")`
+- **Panoply / ncview:** quick looks.
+- **Python:** `xarray.open_dataset("vortexlab_3d_....nc")`
 
 ## Limits
 
-No moisture, microphysics or radiation; the r–z model cannot produce non-axisymmetric
-features (use the 2D model for those); the 2D model has no vertical structure. When the
-r–z vortex core shrinks to one or two grid points, the page warns that values near the
-axis are no longer trustworthy: raise the eddy viscosity K or use a finer grid.
+No moisture, microphysics or radiation. The r–z model cannot produce non-axisymmetric
+features (use the 3D model for those). The 3D model runs at coarse resolution because it
+runs in a browser, so fine-scale features such as individual suction vortices are only
+partly resolved. When the r–z vortex core shrinks to one or two grid points, the page warns
+that values near the axis are no longer trustworthy: raise the eddy viscosity K or use a
+finer grid.
 
 ## Editing the code
 
@@ -68,4 +80,4 @@ python3 build.py   # writes vortexlab.html
 ```
 
 `core.js` has no browser dependencies, so it also runs under Node.js:
-`const Core = require('./src/core.js'); const m = new Core.AxiModel(params); m.step();`
+`const Core = require('./src/core.js'); const m = new Core.Model3D(params); m.step();`

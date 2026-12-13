@@ -93,7 +93,7 @@ canvas { display: block; width: 100%; }
 .notes p, .notes ul { margin: 6px 0; }
 .notes code { font-family: var(--mono); color: var(--text-primary); }
 .notes strong { color: var(--text-primary); }
-body.kind-axi .plane-only, body.kind-plane .axi-only { display: none !important; }
+body.kind-axi .xyz-only, body.kind-xyz .axi-only { display: none !important; }
 
 </style>
 </head>
@@ -102,8 +102,8 @@ body.kind-axi .plane-only, body.kind-plane .axi-only { display: none !important;
   <div class="brand"><strong>VortexLab</strong><span>simplified CM1-style vortex model</span></div>
   <label class="modelpick">Model
     <select id="modelSel">
-      <option value="axi">Axisymmetric (radius–height)</option>
-      <option value="plane">2D horizontal (x–y, top-down)</option>
+      <option value="axi">Axisymmetric r–z (fast)</option>
+      <option value="xyz">Full 3D x–y–z (slower)</option>
     </select>
   </label>
   <div class="runctl">
@@ -134,11 +134,20 @@ body.kind-axi .plane-only, body.kind-plane .axi-only { display: none !important;
           <option value="turbo">Turbo</option>
           <option value="gray">Grayscale</option>
         </select></label>
-        <label class="chk"><input type="checkbox" id="optContour" checked> Streamlines (ψ)</label>
+        <label>Contours <select id="contourSel"></select></label>
         <label class="chk"><input type="checkbox" id="optVectors"> Wind vectors</label>
         <label class="chk axi-only"><input type="checkbox" id="optMirror" checked> Mirror about axis</label>
-        <label class="chk plane-only"><input type="checkbox" id="optTrack" checked> Vortex track</label>
+        <label class="chk xyz-only"><input type="checkbox" id="optTrack" checked> Vortex track</label>
         <label class="chk"><input type="checkbox" id="optLock"> Lock color range</label>
+      </div>
+      <div class="toolbar xyz-only">
+        <label>Slice <select id="sliceSel">
+          <option value="h">Horizontal (x–y)</option>
+          <option value="xz">Vertical x–z</option>
+          <option value="yz">Vertical y–z</option>
+        </select></label>
+        <label>Position <input type="range" id="slicePos" min="0" max="1000" value="0"> <output id="slicePosOut"></output></label>
+        <label class="chk" title="For vertical slices: cut through the lowest-level vortex center"><input type="checkbox" id="optFollow" checked> Through vortex center</label>
       </div>
       <div class="canvaswrap"><canvas id="fieldCanvas"></canvas></div>
       <div class="scrub">
@@ -168,16 +177,14 @@ body.kind-axi .plane-only, body.kind-plane .axi-only { display: none !important;
       <p id="storeInfo" class="muted"></p>
       <div class="exp-vars"><span class="muted">Variables to write:</span> <span id="varChecks"></span></div>
       <div class="exp-row">
-        <button id="ncBtn" class="primary">Download NetCDF (.nc)</button>
-        <span class="muted">Every saved frame, time as the record dimension. Opens in VisIt, ParaView, Panoply, ncview, or Python (xarray).</span>
-      </div>
-      <div class="exp-row axi-only">
-        <button id="nc3Btn">Download 3D NetCDF (.nc)</button>
-        <label>Grid <select id="nc3Grid"><option value="48">48 × 48</option><option value="64" selected>64 × 64</option><option value="96">96 × 96</option></select></label>
-        <label>Frames <select id="nc3Frames"><option value="shown">Frame shown</option><option value="all">All saved</option><option value="every4">Every 4th saved</option></select></label>
+        <button id="nc3Btn" class="primary">Download 3D NetCDF (.nc)</button>
+        <label class="axi-only">Grid <select id="nc3Grid"><option value="48">48 × 48</option><option value="64" selected>64 × 64</option><option value="96">96 × 96</option></select></label>
+        <label>Frames <select id="nc3Frames"><option value="all" selected>All saved</option><option value="every4">Every 4th saved</option><option value="shown">Frame shown</option></select></label>
         <span id="nc3Size" class="muted"></span>
       </div>
-      <p class="muted axi-only small">The 3D file sweeps the r–z solution around the axis onto an x–y–z grid with Cartesian winds (u, v, w), for volume rendering and 3D streamlines in VisIt or ParaView.</p>
+      <p class="muted small">Always 3D: dimensions (time, z, y, x), time as the record dimension, so VisIt's Slice operator, isosurfaces, volume rendering and streamlines all work.
+        <span class="axi-only">The r–z solution is swept around the axis onto the x–y–z grid, with Cartesian winds u and v.</span>
+        <span class="xyz-only">Values are the model's own grid, interpolated to cell centers.</span></p>
       <div class="exp-row">
         <button id="csvBtn">Time series (.csv)</button>
         <button id="pngBtn">Field image (.png)</button>
@@ -194,7 +201,7 @@ body.kind-axi .plane-only, body.kind-plane .axi-only { display: none !important;
 // ============================================================================
 // VortexLab numerical core (no DOM). Two models:
 //   AxiModel   - axisymmetric (r–z) Boussinesq vortex model
-//   PlaneModel - 2D horizontal (x–y) barotropic vorticity model
+//   Model3D    - full 3D (x–y–z) Boussinesq model on a C-grid
 // Plus a NetCDF-3 (classic) writer.
 // ============================================================================
 const Core = (function () {
@@ -233,12 +240,14 @@ function upwindDeriv(q, k, s, i, N, c, order) {
 // stencil fits, normalized so a 2Δ wave is damped at rate kdiff/dt. `par` = parity used
 // to mirror across the low boundary (axis): +1 even, -1 odd, 0 = no mirroring.
 function hyper(q, k, s, i, N, par) {
-  const g = (o) => { const ii = i + o; return ii >= 0 ? q[k + o * s] : par * q[k + (-ii - i) * s]; };
-  const lo = par ? -Infinity : 0;
-  if (i - 3 >= lo && i + 3 <= N) return (g(3) + g(-3) - 6 * (g(2) + g(-2)) + 15 * (g(1) + g(-1)) - 20 * q[k]) / 64;
-  if (i - 2 >= lo && i + 2 <= N) return -(g(2) + g(-2) - 4 * (g(1) + g(-1)) + 6 * q[k]) / 16;
+  const lo = par ? -1e9 : 0;
+  // value at offset o, mirrored across the low boundary with parity `par`
+  const g = hyperVal;
+  if (i - 3 >= lo && i + 3 <= N) return (g(q, k, s, i, 3, par) + g(q, k, s, i, -3, par) - 6 * (g(q, k, s, i, 2, par) + g(q, k, s, i, -2, par)) + 15 * (g(q, k, s, i, 1, par) + g(q, k, s, i, -1, par)) - 20 * q[k]) / 64;
+  if (i - 2 >= lo && i + 2 <= N) return -(g(q, k, s, i, 2, par) + g(q, k, s, i, -2, par) - 4 * (g(q, k, s, i, 1, par) + g(q, k, s, i, -1, par)) + 6 * q[k]) / 16;
   return (q[k + s] + q[k - s] - 2 * q[k]) / 4;
 }
+function hyperVal(q, k, s, i, o, par) { const ii = i + o; return ii >= 0 ? q[k + o * s] : par * q[k + (-ii - i) * s]; }
 
 // Same, periodic, values passed directly
 function upwindP(m3, m2, m1, q0, p1, p2, p3, c, order) {
@@ -671,13 +680,24 @@ AxiModel.fields = {
 };
 
 // ===========================================================================
-// 2D HORIZONTAL (BAROTROPIC) VORTICITY MODEL, doubly periodic
-//   dζ/dt = -J(ψ,ζ) - βv - r ζ + ν∇²ζ + 6th-order hyperdiffusion
+// FULL 3D MODEL
+// Boussinesq, incompressible, Arakawa C-grid (staggered like CM1). Periodic in
+// x and y, rigid ground and lid in z. Pressure comes from a Poisson solve
+// (FFT in x and y, tridiagonal in z) applied as a projection at every RK3 stage.
+// Prognostic: u, v, w, buoyancy b, tracer.
 // ===========================================================================
+// vertical hyperdiffusion term, zero on the boundary levels (no stencil there)
+function hyperZ(q, idx, s, k, kmax) { return k > 0 && k < kmax ? hyper(q, idx, s, k, kmax, 0) : 0; }
+function zDeriv(q, idx, s, k, kmax, c, order) {
+  if (k === 0) return c >= 0 ? 0 : q[idx + s] - q[idx];
+  if (k === kmax) return c >= 0 ? q[idx] - q[idx - s] : 0;
+  return upwindDeriv(q, idx, s, k, kmax, c, order);
+}
+
 // Vortex center on a periodic grid: circular (wrap-aware) mean position of the
 // points with vorticity above 30% of the maximum, weighted by vorticity.
 function vortexCenter(z, N, dx) {
-  let mx = -Infinity; for (let k = 0; k < z.length; k++) if (z[k] > mx) mx = z[k];
+  let mx = -Infinity; for (let k = 0; k < N * N; k++) if (z[k] > mx) mx = z[k];
   const thr = 0.3 * mx, w = 2 * Math.PI / N;
   let sxs = 0, sxc = 0, sys = 0, syc = 0;
   for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) {
@@ -688,251 +708,389 @@ function vortexCenter(z, N, dx) {
   return { x: (ci + 0.5) * dx, y: (cj + 0.5) * dx, i: ci, j: cj };
 }
 
-class PlaneModel {
-  constructor(p) { this.kind = 'plane'; this.p = Object.assign({}, p); this.init(); }
+class Model3D {
+  constructor(p) { this.kind = 'xyz'; this.p = Object.assign({}, p); this.init(); }
 
   init() {
-    const p = this.p, N = this.N = Number(p.N);
-    this.L = p.L * 1000; this.dx = this.L / N; const n = this.n = N * N;
-    const A = () => new Float64Array(n);
-    this.z = A(); this.c = A(); this.z1 = A(); this.c1 = A(); this.tz = A(); this.tc = A();
-    this.psi = A(); this.u = A(); this.v = A(); this.re = A(); this.im = A();
-    this.fft = new FFT(N); this.tre = new Float64Array(N); this.tim = new Float64Array(N);
-    this.invLam = A();
-    for (let ky = 0; ky < N; ky++) for (let kx = 0; kx < N; kx++) {
-      const lam = -4 / (this.dx * this.dx) * (Math.pow(Math.sin(Math.PI * kx / N), 2) + Math.pow(Math.sin(Math.PI * ky / N), 2));
-      this.invLam[ky * N + kx] = (kx === 0 && ky === 0) ? 0 : 1 / lam;
-    }
-    this.W = [];
-    for (let o = -3; o <= 3; o++) { const a = new Int32Array(N); for (let i = 0; i < N; i++) a[i] = (i + o + N) % N; this.W.push(a); }
+    const p = this.p;
+    const [N, NZ] = String(p.grid3).split('x').map(Number);
+    this.N = N; this.NZ = NZ;
+    this.L = p.L * 1000; this.H = p.H * 1000; this.dx = this.L / N; this.dz = this.H / NZ;
+    const nh = this.nh = N * N, n = this.n = nh * NZ, nw = this.nw = nh * (NZ + 1);
+    const A = (m) => new Float64Array(m);
+    this.u = A(n); this.v = A(n); this.w = A(nw); this.b = A(n); this.tr = A(n);
+    this.u1 = A(n); this.v1 = A(n); this.w1 = A(nw); this.b1 = A(n); this.tr1 = A(n);
+    this.tu = A(n); this.tv = A(n); this.tw = A(nw); this.tb = A(n); this.tt = A(n);
+    // "slow" tendencies (turbulence, numerical diffusion, drag, damping): computed at the
+    // first RK stage and held fixed for the other two, as CM1 does
+    this.su = A(n); this.sv = A(n); this.sw = A(nw); this.sb = A(n); this.st = A(n);
+    this.uc = A(n); this.vc = A(n); this.wc = A(n);
+    this.K = A(n); this.phi = A(n); this.bf = A(nw); this.re = A(n); this.im = A(n);
+    this.zc = A(NZ); this.zw = A(NZ + 1);
+    for (let k = 0; k < NZ; k++) this.zc[k] = (k + 0.5) * this.dz;
+    for (let k = 0; k <= NZ; k++) this.zw[k] = k * this.dz;
+    this.fft = new FFT(N); this.tre = A(N); this.tim = A(N);
+    this.lamH = A(nh);
+    for (let ky = 0; ky < N; ky++) for (let kx = 0; kx < N; kx++)
+      this.lamH[ky * N + kx] = -4 / (this.dx * this.dx) * (Math.pow(Math.sin(Math.PI * kx / N), 2) + Math.pow(Math.sin(Math.PI * ky / N), 2));
+    this.Wr = [];
+    for (let o = -3; o <= 3; o++) { const a = new Int32Array(N); for (let i = 0; i < N; i++) a[i] = (i + o + N) % N; this.Wr.push(a); }
+    this.cpz = A(NZ); this.dpr = A(NZ); this.dpi = A(NZ);
+    this.buildBase(); this.buildForcing(); this.buildRD();
     this.initialConditions();
-    this.t = 0; this.nstep = 0; this.dt = 1; this.maxU = 0; this.blown = false;
-    this.solvePsi(this.z); this.velocities();
+    this.project(this.u, this.v, this.w, 1);
+    this.phi.fill(0);
+    this.t = 0; this.nstep = 0; this.dt = Math.min(1, p.dtmax); this.blown = false;
+    this.maxU = 0; this.maxW = 0; this.maxK = p.kconst;
     this.track = [];
+    this.tend(this.u, this.v, this.w, this.b, this.tr, this.dt, true);
   }
 
-  setParam(key, val) { this.p[key] = val; }
+  setParam(key, val) {
+    this.p[key] = val;
+    if (['forcing', 'fB', 'frad', 'fzc', 'fdep'].includes(key)) this.buildForcing();
+    if (['irdamp', 'zd', 'rdalpha'].includes(key)) this.buildRD();
+  }
+
+  buildBase() {
+    const p = this.p; this.Ub = new Float64Array(this.NZ);
+    for (let k = 0; k < this.NZ; k++) this.Ub[k] = p.usfc + (p.utop - p.usfc) * this.zc[k] / this.H;
+  }
+
+  buildForcing() {
+    const p = this.p, N = this.N, nh = this.nh, bf = this.bf; bf.fill(0);
+    if (p.forcing !== 'on') return;
+    const rf = p.frad * 1000, z1 = (p.fzc - p.fdep / 2) * 1000, z2 = (p.fzc + p.fdep / 2) * 1000, xc = this.L / 2;
+    for (let k = 0; k <= this.NZ; k++) {
+      const z = this.zw[k]; if (z <= z1 || z >= z2) continue;
+      const fz = Math.pow(Math.sin(Math.PI * (z - z1) / (z2 - z1)), 2);
+      for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) {
+        const x = (i + 0.5) * this.dx - xc, y = (j + 0.5) * this.dx - xc;
+        bf[k * nh + j * N + i] = p.fB * fz * Math.exp(-(x * x + y * y) / (rf * rf));
+      }
+    }
+  }
+
+  buildRD() {
+    const p = this.p, NZ = this.NZ;
+    this.rdc = new Float64Array(NZ); this.rdw = new Float64Array(NZ + 1);
+    if (p.irdamp !== 'on') return;
+    const zd = p.zd * 1000; if (zd >= this.H) return;
+    const f = (z) => (z > zd ? p.rdalpha * 0.5 * (1 - Math.cos(Math.PI * (z - zd) / (this.H - zd))) : 0);
+    for (let k = 0; k < NZ; k++) this.rdc[k] = f(this.zc[k]);
+    for (let k = 0; k <= NZ; k++) this.rdw[k] = f(this.zw[k]);
+  }
 
   initialConditions() {
-    const p = this.p, N = this.N, L = this.L, dx = this.dx, z = this.z, c = this.c;
+    const p = this.p, N = this.N, NZ = this.NZ, nh = this.nh, dx = this.dx, L = this.L, xc = L / 2;
     const rnd = mulberry32(Math.round(p.seed) || 1);
-    const Rm = p.rmax * 1000, Vm = p.vmax, amp = p.amp / 100, m = Math.round(p.m);
-    const xc = L / 2, yc = L / 2;
-    const phase = rnd() * 2 * Math.PI;
-    // random low-wavenumber noise added to perturbations
-    const nmodes = 6, nA = [], nP = [];
-    for (let q = 1; q <= nmodes; q++) { nA.push(rnd()); nP.push(rnd() * 2 * Math.PI); }
-    const noise = (th) => { let s = 0; for (let q = 0; q < nmodes; q++) s += nA[q] * Math.cos((q + 1) * th + nP[q]); return s / nmodes; };
-    const gauss = (x, y, x0, y0, a, z0) => z0 * Math.exp(-((x - x0) * (x - x0) + (y - y0) * (y - y0)) / (a * a));
-    for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) {
-      const x = (i + 0.5) * dx, y = (j + 0.5) * dx, k = j * N + i;
-      const rx = x - xc, ry = y - yc, r = Math.hypot(rx, ry), th = Math.atan2(ry, rx);
-      let zeta = 0, tr = 0;
-      if (p.init === 'ring') {
-        const r2 = Rm, r1 = p.inner * Rm, eps = p.core;
-        const z2 = 2 * r2 * Vm / ((r2 * r2 - r1 * r1) + eps * r1 * r1);
-        const dlt = Math.max(0.06 * Rm, 1.5 * dx); // edge width, resolved on the grid
-        const S = (rb) => 0.5 * (1 - Math.tanh((r - rb) / dlt));
-        const pert = 1 + amp * (m > 0 ? Math.cos(m * th + phase) : 0) + 0.3 * amp * noise(th);
-        zeta = eps * z2 * S(r1) + z2 * (S(r2) - S(r1)) * pert;
-        tr = r < r2 ? (r < r1 ? 0.5 : 1) : 0;
-      } else if (p.init === 'single') {
-        const a = Rm / 1.1209, z0 = Vm / (0.3191 * a);
-        zeta = gauss(rx, ry, 0, 0, a, z0) * (1 + amp * (m > 0 ? Math.cos(m * th + phase) : 0));
-        tr = r < 2 * Rm ? 1 : 0;
-      } else if (p.init === 'two') {
-        const a = Rm / 1.1209, z0 = Vm / (0.3191 * a), d = p.sep * Rm / 2;
-        zeta = gauss(rx, ry, -d, 0, a, z0) + gauss(rx, ry, d, 0, a, z0 * p.ratio2);
-        tr = Math.hypot(rx + d, ry) < 1.5 * Rm ? 1 : Math.hypot(rx - d, ry) < 1.5 * Rm ? 0.5 : 0;
-      } else if (p.init === 'shear') {
-        const dl = Rm, yy = y - yc;
-        const ypert = dl * amp * 3 * ((m > 0 ? Math.cos(2 * Math.PI * m * x / L + phase) : 0) + 0.5 * noise(2 * Math.PI * x / L));
-        const s = 1 / Math.cosh((yy - ypert) / dl);
-        zeta = Vm / dl * s * s; // u = -Vm tanh(y/δ): cyclonic shear (positive ζ)
-        tr = yy > ypert ? 1 : 0;
+    const Rm = p.rmax * 1000, Vm = p.vmax;
+    const vt = (r) => {
+      if (p.vtype === 'rankine') return r < Rm ? Vm * r / Rm : Vm * Rm / r;
+      if (p.vtype === 'lamb') return r > 0 ? Vm * (Rm / r) * (1 - Math.exp(-1.2564 * (r / Rm) * (r / Rm))) / (1 - Math.exp(-1.2564)) : 0;
+      return 0;
+    };
+    const taper = (r) => (r < 0.35 * L ? 1 : r < 0.5 * L ? Math.pow(Math.cos(0.5 * Math.PI * (r - 0.35 * L) / (0.15 * L)), 2) : 0);
+    const swirl = (x, y) => { const r = Math.hypot(x, y); return r > 1e-9 ? vt(r) * taper(r) / r : 0; }; // v_t / r
+    const zt = Math.min(500, 0.15 * this.H);
+    for (let k = 0; k < NZ; k++) {
+      const z = this.zc[k];
+      for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) {
+        const idx = k * nh + j * N + i;
+        { const x = i * dx - xc, y = (j + 0.5) * dx - xc; this.u[idx] = this.Ub[k] - swirl(x, y) * y; }
+        { const x = (i + 0.5) * dx - xc, y = j * dx - xc; this.v[idx] = swirl(x, y) * x; }
+        const x = (i + 0.5) * dx - xc, y = (j + 0.5) * dx - xc;
+        let b = 0;
+        if (p.bub_dt > 0) {
+          const d = Math.sqrt((x * x + y * y) / Math.pow(p.bub_rh * 1000, 2) + Math.pow((z - p.bub_zc * 1000) / (p.bub_rv * 1000), 2));
+          if (d < 1) b = G * p.bub_dt / TH0 * Math.pow(Math.cos(0.5 * Math.PI * d), 2);
+        }
+        if (p.pert > 0 && z < 0.5 * this.H) b += G * p.pert / TH0 * (2 * rnd() - 1);
+        this.b[idx] = b;
+        this.tr[idx] = 0.5 * (1 - Math.tanh((z - zt) / (0.25 * zt)));
       }
-      z[k] = zeta; c[k] = tr;
-    }
-    if (p.init === 'turb') {
-      const re = this.re, im = this.im, k0 = p.k0;
-      for (let ky = 0; ky < N; ky++) for (let kx = 0; kx < N; kx++) {
-        const kxx = kx <= N / 2 ? kx : kx - N, kyy = ky <= N / 2 ? ky : ky - N;
-        const kk = Math.hypot(kxx, kyy);
-        const a = kk === 0 ? 0 : Math.sqrt(Math.pow(kk, 5) * Math.exp(-2 * Math.pow(kk / k0, 2)));
-        const ph = rnd() * 2 * Math.PI;
-        re[ky * N + kx] = a * Math.cos(ph); im[ky * N + kx] = a * Math.sin(ph);
-      }
-      fft2(re, im, N, this.fft, true, this.tre, this.tim);
-      for (let k = 0; k < this.n; k++) z[k] = re[k];
-      for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) c[j * N + i] = ((Math.floor(i / (N / 8)) + Math.floor(j / (N / 8))) % 2);
-    }
-    // background sinusoidal shear flow U(y) = U0 sin(2πy/L)  →  ζ = -U0 (2π/L) cos(2πy/L)
-    if (p.ushear) for (let j = 0; j < N; j++) {
-      const y = (j + 0.5) * dx, zb = -p.ushear * 2 * Math.PI / L * Math.cos(2 * Math.PI * y / L);
-      for (let i = 0; i < N; i++) z[j * N + i] += zb;
-    }
-    let mean = 0; for (let k = 0; k < this.n; k++) mean += z[k]; mean /= this.n;
-    for (let k = 0; k < this.n; k++) z[k] -= mean;
-    if (p.init === 'turb') { // rescale so max wind = vmax
-      this.solvePsi(z); this.velocities();
-      let mx = 0; for (let k = 0; k < this.n; k++) mx = Math.max(mx, Math.hypot(this.u[k], this.v[k]));
-      const s = mx > 0 ? Vm / mx : 1; for (let k = 0; k < this.n; k++) z[k] *= s;
     }
   }
 
-  poisson(src, out) { // ∇² out = src (FD-consistent spectral solve)
-    const re = this.re, im = this.im, n = this.n;
-    for (let k = 0; k < n; k++) { re[k] = src[k]; im[k] = 0; }
-    fft2(re, im, this.N, this.fft, false, this.tre, this.tim);
-    for (let k = 0; k < n; k++) { re[k] *= this.invLam[k]; im[k] *= this.invLam[k]; }
-    fft2(re, im, this.N, this.fft, true, this.tre, this.tim);
-    for (let k = 0; k < n; k++) out[k] = re[k];
-  }
-  solvePsi(z) { this.poisson(z, this.psi); }
-
-  velocities() {
-    const N = this.N, psi = this.psi, u = this.u, v = this.v, W = this.W, i2 = 1 / (2 * this.dx);
-    let mx = 0;
-    for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) {
-      const k = j * N + i;
-      u[k] = -(psi[W[4][j] * N + i] - psi[W[2][j] * N + i]) * i2;
-      v[k] = (psi[j * N + W[4][i]] - psi[j * N + W[2][i]]) * i2;
-      const s = Math.abs(u[k]) + Math.abs(v[k]); if (s > mx) mx = s;
-    }
-    this.maxU = mx;
-  }
-
-  tend(z, c, dt) {
-    const p = this.p, N = this.N, dx = this.dx, W = this.W;
-    this.solvePsi(z); this.velocities();
-    const psi = this.psi, u = this.u, v = this.v, tz = this.tz, tc = this.tc;
-    const adv = p.adv, ord = Number(adv), beta = p.beta * 1e-11, drag = p.drag, nu = p.nu;
-    const k6 = p.kdiff6 / (64 * dt), id = 1 / dx, id2 = id * id, ar = 1 / (12 * dx * dx);
-    const Wm3 = W[0], Wm2 = W[1], Wm1 = W[2], Wp1 = W[4], Wp2 = W[5], Wp3 = W[6];
-    const fields = [z, c], outs = [tz, tc];
-    for (let j = 0; j < N; j++) {
-      const o = j * N, jm1 = Wm1[j] * N, jp1 = Wp1[j] * N, jm2 = Wm2[j] * N, jp2 = Wp2[j] * N, jm3 = Wm3[j] * N, jp3 = Wp3[j] * N;
+  // Make (u,v,w) non-divergent: solve ∇²φ = ∇·u / cdt, then u -= cdt ∇φ
+  project(u, v, w, cdt) {
+    const N = this.N, NZ = this.NZ, nh = this.nh, dx = this.dx, dz = this.dz, Wr = this.Wr;
+    const re = this.re, im = this.im, phi = this.phi;
+    const ip1 = Wr[4], im1 = Wr[2];
+    for (let k = 0; k < NZ; k++) for (let j = 0; j < N; j++) {
+      const r = k * nh + j * N, rp = k * nh + ip1[j] * N;
       for (let i = 0; i < N; i++) {
-        const k = o + i, im1 = Wm1[i], ip1 = Wp1[i], im2 = Wm2[i], ip2 = Wp2[i], im3 = Wm3[i], ip3 = Wp3[i];
-        for (let f = 0; f < 2; f++) {
-          const q = fields[f];
-          let a;
-          if (adv === 'arakawa') {
-            const pE = psi[o + ip1], pW = psi[o + im1], pN = psi[jp1 + i], pS = psi[jm1 + i];
-            const pNE = psi[jp1 + ip1], pNW = psi[jp1 + im1], pSE = psi[jm1 + ip1], pSW = psi[jm1 + im1];
-            const qE = q[o + ip1], qW = q[o + im1], qN = q[jp1 + i], qS = q[jm1 + i];
-            const qNE = q[jp1 + ip1], qNW = q[jp1 + im1], qSE = q[jm1 + ip1], qSW = q[jm1 + im1];
-            const J1 = (pE - pW) * (qN - qS) - (pN - pS) * (qE - qW);
-            const J2 = pE * (qNE - qSE) - pW * (qNW - qSW) - pN * (qNE - qNW) + pS * (qSE - qSW);
-            const J3 = qN * (pNE - pNW) - qS * (pSE - pSW) - qE * (pNE - pSE) + qW * (pNW - pSW);
-            a = (J1 + J2 + J3) * ar;
-          } else {
-            const uu = u[k], vv = v[k];
-            a = (uu * upwindP(q[o + im3], q[o + im2], q[o + im1], q[k], q[o + ip1], q[o + ip2], q[o + ip3], uu, ord)
-               + vv * upwindP(q[jm3 + i], q[jm2 + i], q[jm1 + i], q[k], q[jp1 + i], q[jp2 + i], q[jp3 + i], vv, ord)) * id;
+        const idx = r + i;
+        re[idx] = ((u[r + ip1[i]] - u[idx]) / dx + (v[rp + i] - v[idx]) / dx + (w[idx + nh] - w[idx]) / dz) / cdt;
+        im[idx] = 0;
+      }
+    }
+    for (let k = 0; k < NZ; k++) fft2(re.subarray(k * nh, (k + 1) * nh), im.subarray(k * nh, (k + 1) * nh), N, this.fft, false, this.tre, this.tim);
+    const a = 1 / (dz * dz), cp = this.cpz, dr = this.dpr, di = this.dpi;
+    for (let m = 0; m < nh; m++) {
+      if (m === 0) { for (let k = 0; k < NZ; k++) { re[k * nh] = 0; im[k * nh] = 0; } continue; }
+      const lam = this.lamH[m];
+      for (let k = 0; k < NZ; k++) {
+        const bk = (k === 0 || k === NZ - 1 ? -a : -2 * a) + lam;
+        const fr = re[k * nh + m], fi = im[k * nh + m];
+        if (k === 0) { cp[0] = a / bk; dr[0] = fr / bk; di[0] = fi / bk; }
+        else { const mm = bk - a * cp[k - 1]; cp[k] = a / mm; dr[k] = (fr - a * dr[k - 1]) / mm; di[k] = (fi - a * di[k - 1]) / mm; }
+      }
+      re[(NZ - 1) * nh + m] = dr[NZ - 1]; im[(NZ - 1) * nh + m] = di[NZ - 1];
+      for (let k = NZ - 2; k >= 0; k--) {
+        re[k * nh + m] = dr[k] - cp[k] * re[(k + 1) * nh + m];
+        im[k * nh + m] = di[k] - cp[k] * im[(k + 1) * nh + m];
+      }
+    }
+    for (let k = 0; k < NZ; k++) fft2(re.subarray(k * nh, (k + 1) * nh), im.subarray(k * nh, (k + 1) * nh), N, this.fft, true, this.tre, this.tim);
+    phi.set(re);
+    for (let k = 0; k < NZ; k++) for (let j = 0; j < N; j++) {
+      const r = k * nh + j * N, rm = k * nh + im1[j] * N;
+      for (let i = 0; i < N; i++) {
+        const idx = r + i;
+        u[idx] -= cdt * (phi[idx] - phi[r + im1[i]]) / dx;
+        v[idx] -= cdt * (phi[idx] - phi[rm + i]) / dx;
+      }
+    }
+    for (let k = 1; k < NZ; k++) {
+      let mean = 0;
+      for (let q = 0; q < nh; q++) { const idx = k * nh + q; w[idx] -= cdt * (phi[idx] - phi[idx - nh]) / dz; mean += w[idx]; }
+      mean /= nh; for (let q = 0; q < nh; q++) w[k * nh + q] -= mean;
+    }
+  }
+
+  centers(u, v, w) {
+    const N = this.N, NZ = this.NZ, nh = this.nh, ip1 = this.Wr[4], uc = this.uc, vc = this.vc, wc = this.wc;
+    let mu = 0, mw = 0;
+    for (let k = 0; k < NZ; k++) for (let j = 0; j < N; j++) {
+      const r = k * nh + j * N, rp = k * nh + ip1[j] * N;
+      for (let i = 0; i < N; i++) {
+        const idx = r + i;
+        uc[idx] = 0.5 * (u[idx] + u[r + ip1[i]]); vc[idx] = 0.5 * (v[idx] + v[rp + i]); wc[idx] = 0.5 * (w[idx] + w[idx + nh]);
+        const a = Math.max(Math.abs(u[idx]), Math.abs(v[idx])); if (a > mu) mu = a;
+        const b = Math.abs(w[idx]); if (b > mw) mw = b;
+      }
+    }
+    this.maxU = mu; this.maxW = mw;
+  }
+
+  computeK(b) {
+    const p = this.p, K = this.K, kc = p.kconst;
+    if (p.sgs !== 'smag') { K.fill(kc); this.maxK = kc; return; }
+    const N = this.N, NZ = this.NZ, nh = this.nh, dx = this.dx, dz = this.dz, Wr = this.Wr;
+    const uc = this.uc, vc = this.vc, wc = this.wc, ip1 = Wr[4], im1 = Wr[2];
+    const L2 = Math.pow(p.cs * Math.cbrt(dx * dx * dz), 2), Pr = p.pr, n2 = p.n2;
+    const Kcap = 0.15 * Math.min(dx * dx, dz * dz) / 0.02;
+    let mk = 0;
+    for (let k = 0; k < NZ; k++) {
+      const ku = k < NZ - 1 ? nh : 0, kd = k > 0 ? nh : 0, dzz = (ku + kd) / nh * dz || dz;
+      for (let j = 0; j < N; j++) {
+        const r = k * nh + j * N, rp = k * nh + ip1[j] * N, rm = k * nh + im1[j] * N;
+        for (let i = 0; i < N; i++) {
+          const idx = r + i, e = r + ip1[i], wv = r + im1[i], nn = rp + i, s = rm + i;
+          const ux = (uc[e] - uc[wv]) / (2 * dx), uy = (uc[nn] - uc[s]) / (2 * dx), uz = (uc[idx + ku] - uc[idx - kd]) / dzz;
+          const vx = (vc[e] - vc[wv]) / (2 * dx), vy = (vc[nn] - vc[s]) / (2 * dx), vz = (vc[idx + ku] - vc[idx - kd]) / dzz;
+          const wx = (wc[e] - wc[wv]) / (2 * dx), wy = (wc[nn] - wc[s]) / (2 * dx), wz = (wc[idx + ku] - wc[idx - kd]) / dzz;
+          const S2 = 2 * (ux * ux + vy * vy + wz * wz) + (uy + vx) ** 2 + (uz + wx) ** 2 + (vz + wy) ** 2;
+          const N2 = n2 + (b[idx + ku] - b[idx - kd]) / dzz;
+          const kk = Math.min(kc + L2 * Math.sqrt(Math.max(0, S2 - N2 / Pr)), Kcap);
+          K[idx] = kk; if (kk > mk) mk = kk;
+        }
+      }
+    }
+    this.maxK = mk;
+  }
+
+  tend(u, v, w, b, tr, dt, slow) {
+    const p = this.p, N = this.N, NZ = this.NZ, nh = this.nh, dx = this.dx, dz = this.dz, Wr = this.Wr;
+    this.centers(u, v, w); if (slow) this.computeK(b);
+    const su = this.su, sv = this.sv, sw = this.sw, sb = this.sb, st = this.st;
+    const uc = this.uc, vc = this.vc, wc = this.wc, K = this.K, bf = this.bf, Ub = this.Ub, rdc = this.rdc, rdw = this.rdw;
+    const tu = this.tu, tv = this.tv, tw = this.tw, tb = this.tb, tt = this.tt;
+    const ord = Number(p.adv), f = p.fcor, N2 = p.n2, iPr = 1 / p.pr, cd = p.cd;
+    const k6 = dt > 0 ? (p.kdiff6 || 0) / dt : 0, semi = p.bbc === 'semi', gs = p.bbc === 'noslip' ? -1 : 1;
+    const idx2 = 1 / (dx * dx), idz2 = 1 / (dz * dz), idx1 = 1 / dx, idz1 = 1 / dz;
+    const [m3, m2, m1, , p1, p2, p3] = Wr;
+    // derivative helpers (undivided)
+    const dX = (q, r, i, c) => upwindP(q[r + m3[i]], q[r + m2[i]], q[r + m1[i]], q[r + i], q[r + p1[i]], q[r + p2[i]], q[r + p3[i]], c, ord);
+    const dY = (q, pl, j, i, c) => upwindP(q[pl + m3[j] * N + i], q[pl + m2[j] * N + i], q[pl + m1[j] * N + i], q[pl + j * N + i], q[pl + p1[j] * N + i], q[pl + p2[j] * N + i], q[pl + p3[j] * N + i], c, ord);
+    const h6 = (q, r, pl, j, i) => {
+      const o = r + i, c0 = q[o];
+      const x6 = q[r + p3[i]] + q[r + m3[i]] - 6 * (q[r + p2[i]] + q[r + m2[i]]) + 15 * (q[r + p1[i]] + q[r + m1[i]]) - 20 * c0;
+      const y6 = q[pl + p3[j] * N + i] + q[pl + m3[j] * N + i] - 6 * (q[pl + p2[j] * N + i] + q[pl + m2[j] * N + i]) + 15 * (q[pl + p1[j] * N + i] + q[pl + m1[j] * N + i]) - 20 * c0;
+      return (x6 + y6) / 64;
+    };
+    const lapH = (q, r, pl, j, i) => (q[r + p1[i]] + q[r + m1[i]] + q[pl + p1[j] * N + i] + q[pl + m1[j] * N + i] - 4 * q[r + i]) * idx2;
+    // ---- u (west face of cell i) and v (south face of cell j) ----
+    for (let k = 0; k < NZ; k++) {
+      const pl = k * nh, Ubk = Ub[k], rdk = rdc[k];
+      for (let j = 0; j < N; j++) {
+        const r = pl + j * N, rp = pl + p1[j] * N, rm = pl + m1[j] * N;
+        for (let i = 0; i < N; i++) {
+          const idx = r + i, iw = m1[i], ie = p1[i];
+          // --- u ---
+          const uu = u[idx];
+          const vu = 0.25 * (v[r + iw] + v[idx] + v[rp + iw] + v[rp + i]);
+          const wu = 0.25 * (w[r + iw] + w[idx] + w[r + iw + nh] + w[idx + nh]);
+          let adv = (uu * dX(u, r, i, uu) + vu * dY(u, pl, j, i, vu)) * idx1 + wu * zDeriv(u, idx, nh, k, NZ - 1, wu, ord) * idz1;
+          const uUp = k < NZ - 1 ? u[idx + nh] : uu, uDn = k > 0 ? u[idx - nh] : gs * uu;
+          const Ku = slow ? 0.5 * (K[idx] + K[r + iw]) : 0;
+          if (slow) {
+            let s = Ku * (lapH(u, r, pl, j, i) + (uUp - 2 * uu + uDn) * idz2) - rdk * (uu - Ubk);
+            if (k6) s += k6 * (h6(u, r, pl, j, i) + hyperZ(u, idx, nh, k, NZ - 1));
+            if (semi && k === 0) s -= cd * Math.sqrt(uu * uu + vu * vu) * uu * idz1;
+            su[idx] = s;
           }
-          const lap = (q[o + ip1] + q[o + im1] + q[jp1 + i] + q[jm1 + i] - 4 * q[k]) * id2;
-          const d6 = (q[o + ip3] + q[o + im3] - 6 * (q[o + ip2] + q[o + im2]) + 15 * (q[o + ip1] + q[o + im1]) - 20 * q[k])
-                   + (q[jp3 + i] + q[jm3 + i] - 6 * (q[jp2 + i] + q[jm2 + i]) + 15 * (q[jp1 + i] + q[jm1 + i]) - 20 * q[k]);
-          let t = -a + nu * lap + k6 * d6;
-          if (f === 0) t += -beta * v[k] - drag * q[k];
-          outs[f][k] = t;
+          tu[idx] = -adv + f * vu + su[idx];
+          // --- v ---
+          const vv = v[idx];
+          const uv = 0.25 * (u[rm + i] + u[rm + ie] + u[idx] + u[r + ie]);
+          const wv = 0.25 * (w[rm + i] + w[idx] + w[rm + i + nh] + w[idx + nh]);
+          adv = (uv * dX(v, r, i, uv) + vv * dY(v, pl, j, i, vv)) * idx1 + wv * zDeriv(v, idx, nh, k, NZ - 1, wv, ord) * idz1;
+          const vUp = k < NZ - 1 ? v[idx + nh] : vv, vDn = k > 0 ? v[idx - nh] : gs * vv;
+          const Kv = slow ? 0.5 * (K[idx] + K[rm + i]) : 0;
+          if (slow) {
+            let s = Kv * (lapH(v, r, pl, j, i) + (vUp - 2 * vv + vDn) * idz2) - rdk * vv;
+            if (k6) s += k6 * (h6(v, r, pl, j, i) + hyperZ(v, idx, nh, k, NZ - 1));
+            if (semi && k === 0) s -= cd * Math.sqrt(uv * uv + vv * vv) * vv * idz1;
+            sv[idx] = s;
+          }
+          tv[idx] = -adv - f * (uv - Ubk) + sv[idx];
+          // --- scalars at the cell center ---
+          const ua = uc[idx], va = vc[idx], wa = wc[idx];
+          for (let s = 0; s < 2; s++) {
+            const q = s === 0 ? b : tr, q0 = q[idx];
+            const a2 = (ua * dX(q, r, i, ua) + va * dY(q, pl, j, i, va)) * idx1 + wa * zDeriv(q, idx, nh, k, NZ - 1, wa, ord) * idz1;
+            const sa = s === 0 ? sb : st;
+            if (slow) {
+              const qUp = k < NZ - 1 ? q[idx + nh] : q0, qDn = k > 0 ? q[idx - nh] : q0;
+              let ss = K[idx] * iPr * (lapH(q, r, pl, j, i) + (qUp - 2 * q0 + qDn) * idz2);
+              if (k6) ss += k6 * (h6(q, r, pl, j, i) + hyperZ(q, idx, nh, k, NZ - 1));
+              if (s === 0) ss -= rdk * q0;
+              sa[idx] = ss;
+            }
+            if (s === 0) tb[idx] = -a2 - N2 * wa + sa[idx]; else tt[idx] = -a2 + sa[idx];
+          }
+        }
+      }
+    }
+    // ---- w (bottom face of cell k), interior levels 1..NZ-1 ----
+    for (let q = 0; q < nh; q++) { tw[q] = 0; tw[NZ * nh + q] = 0; }
+    for (let k = 1; k < NZ; k++) {
+      const pl = k * nh, pd = pl - nh, rdk = rdw[k];
+      for (let j = 0; j < N; j++) {
+        const r = pl + j * N, rd = pd + j * N, rpu = pl + p1[j] * N, rpd = pd + p1[j] * N;
+        for (let i = 0; i < N; i++) {
+          const idx = r + i, ie = p1[i], ww = w[idx];
+          const uw = 0.25 * (u[rd + i] + u[rd + ie] + u[idx] + u[r + ie]);
+          const vw = 0.25 * (v[rd + i] + v[rpd + i] + v[idx] + v[rpu + i]);
+          const adv = (uw * dX(w, r, i, uw) + vw * dY(w, pl, j, i, vw)) * idx1 + ww * zDeriv(w, idx, nh, k, NZ, ww, ord) * idz1;
+          if (slow) {
+            const Kw = 0.5 * (K[idx] + K[idx - nh]);
+            let s = Kw * (lapH(w, r, pl, j, i) + (w[idx + nh] - 2 * ww + w[idx - nh]) * idz2) - rdk * ww;
+            if (k6) s += k6 * (h6(w, r, pl, j, i) + hyperZ(w, idx, nh, k, NZ));
+            sw[idx] = s;
+          }
+          tw[idx] = -adv + 0.5 * (b[idx] + b[idx - nh]) + bf[idx] + sw[idx];
         }
       }
     }
   }
 
   computeDt() {
-    const p = this.p; let dt = p.dtmax;
+    const p = this.p, dmin = Math.min(this.dx, this.dz);
+    let dt = p.dtmax;
     if (this.maxU > 0) dt = Math.min(dt, p.cfl * this.dx / this.maxU);
-    if (p.nu > 0) dt = Math.min(dt, 0.2 * this.dx * this.dx / p.nu);
-    if (this.dtLimit > 0) dt = Math.min(dt, this.dtLimit); // land exactly on output times
+    if (this.maxW > 0) dt = Math.min(dt, p.cfl * this.dz / this.maxW);
+    if (this.maxK > 0) dt = Math.min(dt, 0.15 * dmin * dmin / this.maxK);
+    if (p.n2 > 0) dt = Math.min(dt, 1 / Math.sqrt(p.n2));
+    if (this.dtLimit > 0) dt = Math.min(dt, this.dtLimit);
     return Math.max(dt, 1e-4);
   }
 
   step() {
     const dt = this.computeDt(); this.dt = dt;
-    const n = this.n, z = this.z, c = this.c, z1 = this.z1, c1 = this.c1, tz = this.tz, tc = this.tc;
-    this.tend(z, c, dt);
-    for (let k = 0; k < n; k++) { z1[k] = z[k] + dt / 3 * tz[k]; c1[k] = c[k] + dt / 3 * tc[k]; }
-    this.tend(z1, c1, dt);
-    for (let k = 0; k < n; k++) { z1[k] = z[k] + dt / 2 * tz[k]; c1[k] = c[k] + dt / 2 * tc[k]; }
-    this.tend(z1, c1, dt);
-    for (let k = 0; k < n; k++) { z[k] += dt * tz[k]; c[k] += dt * tc[k]; }
+    const S = [this.u, this.v, this.w, this.b, this.tr], S1 = [this.u1, this.v1, this.w1, this.b1, this.tr1];
+    const T = [this.tu, this.tv, this.tw, this.tb, this.tt];
+    const upd = (dst, c) => { for (let f = 0; f < 5; f++) { const a = S[f], d = dst[f], t = T[f]; for (let q = 0; q < a.length; q++) d[q] = a[q] + c * t[q]; } };
+    this.tend(this.u, this.v, this.w, this.b, this.tr, dt, true); upd(S1, dt / 3); this.project(this.u1, this.v1, this.w1, dt / 3);
+    this.tend(this.u1, this.v1, this.w1, this.b1, this.tr1, dt); upd(S1, dt / 2); this.project(this.u1, this.v1, this.w1, dt / 2);
+    this.tend(this.u1, this.v1, this.w1, this.b1, this.tr1, dt); upd(S, dt); this.project(this.u, this.v, this.w, dt);
     this.t += dt; this.nstep++;
-    if (!isFinite(this.maxU) || !isFinite(z[0])) this.blown = true;
+    if (!isFinite(this.maxU + this.maxW) || !isFinite(this.u[0] + this.w[this.nh + 1])) this.blown = true;
   }
 
-  refresh() { this.solvePsi(this.z); this.velocities(); }
-
-  pressure() { // ∇²(p/ρ) = 2(ψxx ψyy − ψxy²) + f ζ
-    const N = this.N, psi = this.psi, W = this.W, dx2 = this.dx * this.dx, f = this.p.fcor;
-    const rhs = new Float64Array(this.n), out = new Float64Array(this.n);
-    for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) {
-      const k = j * N + i, jp = W[4][j] * N, jm = W[2][j] * N, ip = W[4][i], im = W[2][i];
-      const pxx = (psi[j * N + ip] - 2 * psi[k] + psi[j * N + im]) / dx2;
-      const pyy = (psi[jp + i] - 2 * psi[k] + psi[jm + i]) / dx2;
-      const pxy = (psi[jp + ip] - psi[jp + im] - psi[jm + ip] + psi[jm + im]) / (4 * dx2);
-      rhs[k] = 2 * (pxx * pyy - pxy * pxy) + f * this.z[k];
+  // vertical vorticity at cell centers (average of the four corner values)
+  vorticity(out) {
+    const N = this.N, NZ = this.NZ, nh = this.nh, dx = this.dx, u = this.u, v = this.v, m1 = this.Wr[2], p1 = this.Wr[4];
+    const cz = new Float64Array(nh);
+    for (let k = 0; k < NZ; k++) {
+      const pl = k * nh;
+      for (let j = 0; j < N; j++) for (let i = 0; i < N; i++)
+        cz[j * N + i] = (v[pl + j * N + i] - v[pl + j * N + m1[i]] - u[pl + j * N + i] + u[pl + m1[j] * N + i]) / dx;
+      for (let j = 0; j < N; j++) for (let i = 0; i < N; i++)
+        out[pl + j * N + i] = 0.25 * (cz[j * N + i] + cz[j * N + p1[i]] + cz[p1[j] * N + i] + cz[p1[j] * N + p1[i]]);
     }
-    this.poisson(rhs, out);
-    for (let k = 0; k < this.n; k++) out[k] *= RHO / 100;
     return out;
   }
 
-  center() { return vortexCenter(this.z, this.N, this.dx); }
-
   makeFrame() {
-    this.refresh();
-    const N = this.N, n = this.n, W = this.W, dx = this.dx;
+    this.centers(this.u, this.v, this.w);
+    const n = this.n, nh = this.nh, NZ = this.NZ, N = this.N;
     const F = () => new Float32Array(n);
-    const fr = { zeta: F(), psi: F(), spd: F(), u: F(), v: F(), p: F(), ow: F(), tr: F() };
-    const pr = this.pressure();
-    for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) {
-      const k = j * N + i, u = this.u, v = this.v;
-      const jp = W[4][j] * N + i, jm = W[2][j] * N + i, ip = j * N + W[4][i], im = j * N + W[2][i];
-      const ux = (u[ip] - u[im]) / (2 * dx), uy = (u[jp] - u[jm]) / (2 * dx), vx = (v[ip] - v[im]) / (2 * dx), vy = (v[jp] - v[jm]) / (2 * dx);
-      const sn = ux - vy, ss = vx + uy;
-      fr.zeta[k] = this.z[k]; fr.psi[k] = this.psi[k]; fr.u[k] = u[k]; fr.v[k] = v[k];
-      fr.spd[k] = Math.hypot(u[k], v[k]); fr.p[k] = pr[k]; fr.ow[k] = sn * sn + ss * ss - this.z[k] * this.z[k]; fr.tr[k] = this.c[k];
+    const fr = { u: F(), v: F(), w: F(), spd: F(), zeta: F(), p: F(), th: F(), tr: F(), K: F() };
+    const zeta = this.vorticity(new Float64Array(n));
+    for (let k = 0; k < NZ; k++) for (let q = 0; q < nh; q++) {
+      const idx = k * nh + q, uu = this.uc[idx], vv = this.vc[idx];
+      fr.u[idx] = uu; fr.v[idx] = vv; fr.w[idx] = this.wc[idx]; fr.spd[idx] = Math.hypot(uu, vv);
+      fr.zeta[idx] = zeta[idx]; fr.p[idx] = RHO * this.phi[idx] / 100;
+      fr.th[idx] = (this.b[idx] + 0.5 * (this.bf[idx] + this.bf[idx + nh])) * TH0 / G;
+      fr.tr[idx] = this.tr[idx]; fr.K[idx] = this.K[idx];
     }
-    const x = new Float32Array(N); for (let i = 0; i < N; i++) x[i] = (i + 0.5) * dx;
-    return { kind: 'plane', t: this.t, nx: N, ny: N, x, y: x.slice(), fields: fr };
+    // pressure relative to the horizontal mean at each level
+    for (let k = 0; k < NZ; k++) { let m = 0; for (let q = 0; q < nh; q++) m += fr.p[k * nh + q]; m /= nh; for (let q = 0; q < nh; q++) fr.p[k * nh + q] -= m; }
+    const x = new Float32Array(N), z = new Float32Array(NZ);
+    for (let i = 0; i < N; i++) x[i] = (i + 0.5) * this.dx;
+    for (let k = 0; k < NZ; k++) z[k] = this.zc[k];
+    return { kind: 'xyz', t: this.t, nx: N, ny: N, nz: NZ, x, y: x.slice(), z, fields: fr };
   }
 
   diagnostics() {
-    this.refresh();
-    let zmax = -Infinity, zmin = Infinity, smax = 0, ke = 0, ens = 0;
-    for (let k = 0; k < this.n; k++) {
-      const z = this.z[k], s2 = this.u[k] * this.u[k] + this.v[k] * this.v[k];
-      if (z > zmax) zmax = z; if (z < zmin) zmin = z; if (s2 > smax) smax = s2;
-      ke += 0.5 * s2; ens += 0.5 * z * z;
+    const fr = this.makeFrame(), F = fr.fields, nh = this.nh;
+    let smax = 0, sfc = 0, zv = -Infinity, zs = -Infinity, wmax = -Infinity, wmin = Infinity, pmin = Infinity, ke = 0;
+    for (let q = 0; q < this.n; q++) {
+      const s = F.spd[q], z = F.zeta[q], w = F.w[q];
+      if (s > smax) smax = s; if (z > zv) zv = z; if (w > wmax) wmax = w; if (w < wmin) wmin = w; if (F.p[q] < pmin) pmin = F.p[q];
+      if (q < nh) { if (s > sfc) sfc = s; if (z > zs) zs = z; }
+      ke += 0.5 * (s * s + w * w);
     }
-    const pr = this.pressure(); let pmin = Infinity; for (let k = 0; k < this.n; k++) if (pr[k] < pmin) pmin = pr[k];
-    const c = this.center();
-    this.track.push([this.t, c.x, c.y]);
-    return { t: this.t, zmax, zmin, smax: Math.sqrt(smax), pmin, ke: ke / this.n, ens: ens / this.n, cx: c.x / 1000, cy: c.y / 1000 };
+    const c = vortexCenter(F.zeta.subarray(0, nh), this.N, this.dx);
+    if (zs > 0.01) this.track.push([this.t, c.x, c.y]);   // only once there is a vortex to follow
+    return { t: this.t, sfcmax: sfc, smax, zvsfc: zs, zvmax: zv, pmin, wmax, wmin, ke: ke / this.n, cx: c.x / 1000, cy: c.y / 1000 };
   }
 }
-PlaneModel.series = [
-  { key: 'smax', label: 'Max wind speed', units: 'm/s' },
-  { key: 'zmax', label: 'Max vorticity', units: 's⁻¹' },
-  { key: 'zmin', label: 'Min vorticity', units: 's⁻¹' },
+Model3D.series = [
+  { key: 'sfcmax', label: 'Max horizontal wind, lowest level', units: 'm/s' },
+  { key: 'smax', label: 'Max horizontal wind, any height', units: 'm/s' },
+  { key: 'zvsfc', label: 'Max vertical vorticity, lowest level', units: 's⁻¹' },
+  { key: 'zvmax', label: 'Max vertical vorticity, any height', units: 's⁻¹' },
   { key: 'pmin', label: 'Min pressure perturbation', units: 'hPa' },
+  { key: 'wmax', label: 'Max updraft', units: 'm/s' },
+  { key: 'wmin', label: 'Max downdraft (min w)', units: 'm/s' },
   { key: 'ke', label: 'Mean kinetic energy', units: 'm²/s²' },
-  { key: 'ens', label: 'Mean enstrophy', units: 's⁻²' },
-  { key: 'cx', label: 'Vortex center x', units: 'km' },
-  { key: 'cy', label: 'Vortex center y', units: 'km' },
+  { key: 'cx', label: 'Vortex center x (lowest level)', units: 'km' },
+  { key: 'cy', label: 'Vortex center y (lowest level)', units: 'km' },
 ];
-PlaneModel.fields = {
+Model3D.fields = {
   zeta: { label: 'Vertical vorticity ζ', units: 's⁻¹', signed: true, nc: 'zvort', long: 'vertical vorticity', ncu: 's-1' },
-  spd: { label: 'Wind speed', units: 'm/s', signed: false, nc: 'speed', long: 'horizontal wind speed', ncu: 'm s-1' },
-  u: { label: 'Zonal wind u', units: 'm/s', signed: true, nc: 'u', long: 'x-component of velocity', ncu: 'm s-1' },
-  v: { label: 'Meridional wind v', units: 'm/s', signed: true, nc: 'v', long: 'y-component of velocity', ncu: 'm s-1' },
-  p: { label: 'Pressure perturbation p′', units: 'hPa', signed: true, nc: 'prspert', long: 'balanced pressure perturbation', ncu: 'hPa' },
-  ow: { label: 'Okubo–Weiss parameter', units: 's⁻²', signed: true, nc: 'okubo_weiss', long: 'Okubo-Weiss parameter (strain^2 - vorticity^2)', ncu: 's-2' },
-  psi: { label: 'Streamfunction ψ', units: 'm²/s', signed: true, nc: 'psi', long: 'streamfunction', ncu: 'm2 s-1' },
-  tr: { label: 'Passive tracer', units: '–', signed: false, nc: 'tracer', long: 'passive tracer', ncu: '1' },
+  w: { label: 'Vertical velocity w', units: 'm/s', signed: true, nc: 'winterp', long: 'vertical velocity (cell center)', ncu: 'm s-1' },
+  spd: { label: 'Horizontal wind speed', units: 'm/s', signed: false, nc: 'wspd', long: 'horizontal wind speed', ncu: 'm s-1' },
+  u: { label: 'x-wind u', units: 'm/s', signed: true, nc: 'uinterp', long: 'x-component of velocity (cell center)', ncu: 'm s-1' },
+  v: { label: 'y-wind v', units: 'm/s', signed: true, nc: 'vinterp', long: 'y-component of velocity (cell center)', ncu: 'm s-1' },
+  p: { label: 'Pressure perturbation p′', units: 'hPa', signed: true, nc: 'prspert', long: 'pressure perturbation from the horizontal mean', ncu: 'hPa' },
+  th: { label: 'Potential temp. perturbation θ′', units: 'K', signed: true, nc: 'thpert', long: 'potential temperature perturbation (incl. forcing)', ncu: 'K' },
+  tr: { label: 'Passive tracer', units: '–', signed: false, nc: 'tracer', long: 'passive tracer (initially near-surface layer)', ncu: '1' },
+  K: { label: 'Eddy viscosity K', units: 'm²/s', signed: false, nc: 'kmh', long: 'eddy viscosity', ncu: 'm2 s-1' },
 };
 
 // ===========================================================================
@@ -1005,7 +1163,7 @@ function ncWrite(spec) {
   return parts;
 }
 
-return { AxiModel, PlaneModel, ncWrite, vortexCenter, G, TH0, RHO };
+return { AxiModel, Model3D, ncWrite, vortexCenter, G, TH0, RHO };
 })();
 if (typeof module !== 'undefined') module.exports = Core;
 
@@ -1080,55 +1238,71 @@ const SCHEMA = {
       { id: 'tapfrq', label: 'Output interval (saved frames)', cm1: 'tapfrq', type: 'log', min: 1, max: 3600, unit: 's' },
     ] },
   ],
-  plane: [
+  xyz: [
     { group: 'Setup', items: [
       { id: 'preset', label: 'Preset', type: 'select', reset: true, options: [
-        ['multivortex', 'Multiple-vortex breakdown (thin ring, tornado scale)'],
-        ['eyewall', 'Polygonal eyewall (hurricane scale)'],
-        ['merger', 'Two-vortex merger'],
-        ['betadrift', 'β-drift of a tropical cyclone'],
-        ['shearzone', 'Shear-zone rollup (gust front / QLCS misovortices)'],
-        ['turb', 'Decaying 2D turbulence'],
+        ['tornado3', 'Tornado-like vortex (forced updraft, low swirl)'],
+        ['multi3', 'Multiple-vortex breakdown (high swirl, 64×64 grid, slower)'],
+        ['translate3', 'Translating vortex in a background wind'],
+        ['spindown3', 'Vortex spin-down over the ground'],
+        ['thermal3', 'Rotating warm bubble (dry thermal)'],
         ['custom', 'Custom'],
       ] },
-      { id: 'N', label: 'Grid points (N × N)', cm1: 'nx = ny', type: 'select', reset: true,
-        options: [['64', '64 × 64 (fast)'], ['128', '128 × 128'], ['256', '256 × 256 (slow)']] },
-      { id: 'L', label: 'Domain size', cm1: 'nx·dx', type: 'log', min: 0.5, max: 4000, unit: 'km', reset: true },
-      { id: 'timax', label: 'Run length', cm1: 'timax', type: 'log', min: 0.5, max: 5000, unit: 'min' },
-    ] },
-    { group: 'Initial condition', items: [
-      { id: 'init', label: 'Initial condition', cm1: 'iinit', type: 'select', reset: true, options: [
-        ['ring', 'Vorticity ring / Rankine vortex'], ['single', 'Single Lamb–Oseen vortex'], ['two', 'Two vortices'],
-        ['shear', 'Shear zone'], ['turb', 'Random turbulence'] ] },
-      { id: 'vmax', label: 'Max wind (shear zone: half velocity jump)', type: 'range', min: 1, max: 120, step: 1, unit: 'm/s', reset: true },
-      { id: 'rmax', label: 'Radius of max wind (shear zone: half-width)', type: 'log', min: 0.01, max: 500, unit: 'km', reset: true, show: (p) => p.init !== 'turb' },
-      { id: 'inner', label: 'Ring inner/outer radius (0 = Rankine)', type: 'range', min: 0, max: 0.95, step: 0.01, reset: true, show: (p) => p.init === 'ring' },
-      { id: 'core', label: 'Core/ring vorticity ratio (0 = hollow)', type: 'range', min: 0, max: 1, step: 0.01, reset: true, show: (p) => p.init === 'ring' },
-      { id: 'm', label: 'Perturbation wavenumber (0 = noise only)', type: 'range', min: 0, max: 12, step: 1, reset: true, show: (p) => ['ring', 'single', 'shear'].includes(p.init) },
-      { id: 'amp', label: 'Perturbation amplitude', type: 'range', min: 0, max: 20, step: 0.5, unit: '%', reset: true, show: (p) => ['ring', 'single', 'shear'].includes(p.init) },
-      { id: 'sep', label: 'Separation (× radius of max wind)', type: 'range', min: 1.5, max: 8, step: 0.1, reset: true, show: (p) => p.init === 'two' },
-      { id: 'ratio2', label: 'Strength of 2nd vortex (− = opposite spin)', type: 'range', min: -1, max: 1, step: 0.05, reset: true, show: (p) => p.init === 'two' },
-      { id: 'k0', label: 'Peak wavenumber of eddies', type: 'range', min: 2, max: 24, step: 1, reset: true, show: (p) => p.init === 'turb' },
-      { id: 'ushear', label: 'Background sinusoidal shear flow', type: 'range', min: 0, max: 30, step: 0.5, unit: 'm/s', reset: true },
-      { id: 'seed', label: 'Random seed', type: 'range', min: 1, max: 99, step: 1, reset: true },
+      { id: 'grid3', label: 'Grid points (x × y × z)', cm1: 'nx = ny, nz', type: 'select', reset: true,
+        options: [['32x24', '32 × 32 × 24 (fast)'], ['64x32', '64 × 64 × 32 (slow)'], ['64x48', '64 × 64 × 48 (slower)'], ['128x48', '128 × 128 × 48 (very slow)']] },
+      { id: 'L', label: 'Domain width (x and y, periodic)', cm1: 'nx·dx', type: 'log', min: 0.5, max: 50, unit: 'km', reset: true },
+      { id: 'H', label: 'Domain depth', cm1: 'nz·dz', type: 'log', min: 0.5, max: 20, unit: 'km', reset: true },
+      { id: 'timax', label: 'Run length', cm1: 'timax', type: 'log', min: 1, max: 240, unit: 'min' },
     ] },
     { group: 'Numerics', items: [
-      { id: 'adv', label: 'Advection scheme', cm1: 'hadvordrs', type: 'select',
-        options: [['arakawa', 'Arakawa Jacobian (energy/enstrophy conserving)'], ['5', '5th-order upwind (CM1 default)'], ['3', '3rd-order upwind'], ['2', '2nd-order centered']] },
+      { id: 'adv', label: 'Advection scheme', cm1: 'hadvordrs / vadvordrs', type: 'select',
+        options: [['5', '5th-order upwind (CM1 default)'], ['3', '3rd-order upwind'], ['2', '2nd-order centered'], ['1', '1st-order upwind']] },
       { id: 'cfl', label: 'Target CFL number', cm1: 'adapt_dt / cflmax', type: 'range', min: 0.1, max: 1.2, step: 0.05 },
-      { id: 'dtmax', label: 'Max time step', cm1: 'dtl', type: 'log', min: 0.05, max: 1200, unit: 's' },
+      { id: 'dtmax', label: 'Max time step', cm1: 'dtl', type: 'log', min: 0.05, max: 20, unit: 's' },
+      { id: 'kdiff6', label: '6th-order numerical diffusion (nondimensional)', cm1: 'idiff=1, difforder=6, kdiff6', type: 'range', min: 0, max: 0.24, step: 0.005 },
     ] },
-    { group: 'Diffusion & friction', items: [
-      { id: 'nu', label: 'Viscosity ν', cm1: 'kdiff2', type: 'log', min: 0.01, max: 5000, unit: 'm²/s' },
-      { id: 'kdiff6', label: '6th-order hyperdiffusion (nondimensional)', cm1: 'idiff=1, difforder=6, kdiff6', type: 'range', min: 0, max: 0.2, step: 0.005 },
-      { id: 'drag', label: 'Linear surface drag', cm1: '(Ekman friction)', type: 'range', min: 0, max: 0.002, step: 0.00001, unit: 's⁻¹' },
+    { group: 'Turbulence & surface', items: [
+      { id: 'sgs', label: 'Subgrid turbulence', cm1: 'sgsmodel', type: 'select',
+        options: [['const', 'Constant eddy viscosity'], ['smag', 'Smagorinsky']] },
+      { id: 'kconst', label: 'Eddy viscosity K (background for Smagorinsky)', cm1: 'kdiff2 / l_h', type: 'log', min: 0.5, max: 200, unit: 'm²/s' },
+      { id: 'cs', label: 'Smagorinsky constant', cm1: 'c_s', type: 'range', min: 0.05, max: 0.35, step: 0.01, show: (p) => p.sgs === 'smag' },
+      { id: 'pr', label: 'Turbulent Prandtl number', cm1: 'Pr', type: 'range', min: 0.3, max: 3, step: 0.05 },
+      { id: 'bbc', label: 'Lower boundary', cm1: 'bbc', type: 'select',
+        options: [['free', 'Free-slip (1)'], ['noslip', 'No-slip (2)'], ['semi', 'Semi-slip, surface drag (3)']] },
+      { id: 'cd', label: 'Surface drag coefficient', cm1: 'cnstcd', type: 'log', min: 0.0005, max: 0.05, show: (p) => p.bbc === 'semi' },
     ] },
     { group: 'Environment', items: [
-      { id: 'beta', label: 'β = df/dy', cm1: 'betaplane', type: 'range', min: 0, max: 5, step: 0.05, unit: '10⁻¹¹ m⁻¹s⁻¹' },
-      { id: 'fcor', label: 'Coriolis f (affects pressure only)', cm1: 'fcor', type: 'range', min: 0, max: 0.0002, step: 0.000005, unit: 's⁻¹' },
+      { id: 'fcor', label: 'Background rotation f = 2Ω', cm1: 'fcor', type: 'range', min: 0, max: 0.06, step: 0.0005, unit: 's⁻¹' },
+      { id: 'n2', label: 'Static stability N²', cm1: 'isnd (const N)', type: 'range', min: 0, max: 0.0004, step: 0.00001, unit: 's⁻²' },
+      { id: 'usfc', label: 'Background x-wind at the ground', cm1: 'iwnd (u profile)', type: 'range', min: -20, max: 20, step: 0.5, unit: 'm/s', reset: true },
+      { id: 'utop', label: 'Background x-wind at the top', cm1: 'iwnd (u profile)', type: 'range', min: -30, max: 30, step: 0.5, unit: 'm/s', reset: true },
+      { id: 'irdamp', label: 'Rayleigh damping layer', cm1: 'irdamp', type: 'select', options: [['off', 'Off (0)'], ['on', 'On (1)']] },
+      { id: 'zd', label: 'Damping starts at height', cm1: 'zd', type: 'range', min: 0.2, max: 20, step: 0.1, unit: 'km', show: (p) => p.irdamp === 'on' },
+      { id: 'rdalpha', label: 'Damping rate', cm1: 'rdalpha', type: 'log', min: 0.0003, max: 0.03, unit: 's⁻¹', show: (p) => p.irdamp === 'on' },
+    ] },
+    { group: 'Updraft forcing (Fiedler-type)', items: [
+      { id: 'forcing', label: 'Steady buoyancy forcing', type: 'select', options: [['off', 'Off'], ['on', 'On']] },
+      { id: 'fB', label: 'Peak buoyancy', type: 'range', min: 0, max: 1, step: 0.01, unit: 'm/s²', show: (p) => p.forcing === 'on' },
+      { id: 'frad', label: 'Forcing radius', type: 'log', min: 0.05, max: 20, unit: 'km', show: (p) => p.forcing === 'on' },
+      { id: 'fzc', label: 'Forcing center height', type: 'range', min: 0.1, max: 15, step: 0.05, unit: 'km', show: (p) => p.forcing === 'on' },
+      { id: 'fdep', label: 'Forcing depth', type: 'range', min: 0.1, max: 15, step: 0.05, unit: 'km', show: (p) => p.forcing === 'on' },
+    ] },
+    { group: 'Initial vortex', items: [
+      { id: 'vtype', label: 'Vortex profile', cm1: 'iinit', type: 'select', reset: true,
+        options: [['none', 'None'], ['rankine', 'Rankine'], ['lamb', 'Lamb–Oseen']] },
+      { id: 'vmax', label: 'Max tangential wind', type: 'range', min: 0, max: 120, step: 1, unit: 'm/s', reset: true, show: (p) => p.vtype !== 'none' },
+      { id: 'rmax', label: 'Radius of max wind', type: 'log', min: 0.02, max: 20, unit: 'km', reset: true, show: (p) => p.vtype !== 'none' },
+    ] },
+    { group: 'Warm bubble & noise', items: [
+      { id: 'bub_dt', label: 'Bubble Δθ (0 = off)', cm1: 'init3d (bubble)', type: 'range', min: 0, max: 8, step: 0.1, unit: 'K', reset: true },
+      { id: 'bub_rh', label: 'Horizontal radius', cm1: 'bhrad', type: 'log', min: 0.05, max: 20, unit: 'km', reset: true, show: (p) => p.bub_dt > 0 },
+      { id: 'bub_rv', label: 'Vertical radius', cm1: 'bvrad', type: 'log', min: 0.05, max: 10, unit: 'km', reset: true, show: (p) => p.bub_dt > 0 },
+      { id: 'bub_zc', label: 'Center height', cm1: 'zc', type: 'range', min: 0, max: 15, step: 0.05, unit: 'km', reset: true, show: (p) => p.bub_dt > 0 },
+      { id: 'pert', label: 'Random θ noise (breaks symmetry)', cm1: 'irandp / ptpert', type: 'range', min: 0, max: 2, step: 0.05, unit: 'K', reset: true },
+      { id: 'seed', label: 'Random seed', type: 'range', min: 1, max: 99, step: 1, reset: true },
     ] },
     { group: 'Output', items: [
-      { id: 'tapfrq', label: 'Output interval (saved frames)', cm1: 'tapfrq', type: 'log', min: 0.5, max: 7200, unit: 's' },
+      { id: 'tapfrq', label: 'Output interval (saved frames)', cm1: 'tapfrq', type: 'log', min: 1, max: 3600, unit: 's' },
     ] },
   ],
 };
@@ -1137,9 +1311,10 @@ const AXI_BASE = { preset: 'tornado', grid: '96x48', R: 2, H: 2, timax: 30, adv:
   sgs: 'const', kconst: 15, cs: 0.18, pr: 1, bbc: 'semi', cd: 0.01, fcor: 0.006, n2: 0, irdamp: 'off', zd: 1.6, rdalpha: 0.003,
   forcing: 'on', fB: 0.5, frad: 0.4, fzc: 1.2, fdep: 1.6, vtype: 'none', vmax: 40, rmax: 0.3,
   bub_dt: 0, bub_rh: 1, bub_rv: 1, bub_zc: 1, tapfrq: 30 };
-const PLANE_BASE = { preset: 'multivortex', N: '128', L: 2, timax: 3, init: 'ring', vmax: 50, rmax: 0.25, inner: 0.7, core: 0,
-  m: 4, amp: 2, sep: 3, ratio2: 1, k0: 8, ushear: 0, seed: 1, adv: 'arakawa', cfl: 0.8, dtmax: 5, nu: 0.5, kdiff6: 0.02,
-  drag: 0, beta: 0, fcor: 0, tapfrq: 5 };
+const XYZ_BASE = { preset: 'tornado3', grid3: '32x24', L: 3, H: 2, timax: 20, adv: '5', cfl: 0.8, dtmax: 3, kdiff6: 0.04,
+  sgs: 'const', kconst: 15, cs: 0.18, pr: 1, bbc: 'semi', cd: 0.01, fcor: 0.006, n2: 0, usfc: 0, utop: 0, irdamp: 'off', zd: 1.6, rdalpha: 0.003,
+  forcing: 'on', fB: 0.5, frad: 0.4, fzc: 1.2, fdep: 1.6, vtype: 'none', vmax: 40, rmax: 0.3,
+  bub_dt: 0, bub_rh: 1, bub_rv: 1, bub_zc: 1, pert: 0.1, seed: 1, tapfrq: 30 };
 
 const PRESETS = {
   axi: {
@@ -1150,17 +1325,17 @@ const PRESETS = {
       bbc: 'free', sgs: 'smag', kconst: 5, irdamp: 'on', zd: 6.5, dtmax: 5, timax: 20, tapfrq: 30 },
     meso: { fB: 0.06, frad: 3, fzc: 5, fdep: 8, fcor: 0.002, R: 20, H: 12, cd: 0.005, sgs: 'smag', kconst: 20, dtmax: 5, timax: 60, tapfrq: 60 },
   },
-  plane: {
-    multivortex: {},
-    eyewall: { L: 300, vmax: 50, rmax: 40, inner: 0.75, core: 0.1, m: 0, amp: 3, nu: 30, kdiff6: 0.02, dtmax: 120, timax: 720, tapfrq: 600 },
-    merger: { init: 'two', L: 4, vmax: 40, rmax: 0.2, sep: 3, ratio2: 1, timax: 5, tapfrq: 5 },
-    betadrift: { init: 'single', L: 2000, vmax: 40, rmax: 100, m: 0, amp: 0, beta: 2, fcor: 0.00005, nu: 200, dtmax: 600, timax: 4320, tapfrq: 3600 },
-    shearzone: { init: 'shear', L: 4, vmax: 15, rmax: 0.1, m: 6, amp: 2, timax: 5, tapfrq: 5 },
-    turb: { init: 'turb', L: 10, vmax: 10, k0: 8, nu: 0.5, kdiff6: 0.05, timax: 30, tapfrq: 30 },
+  xyz: {
+    tornado3: {},
+    multi3: { grid3: '64x32', fcor: 0.03, fB: 0.8, frad: 0.7, kconst: 4, pert: 1, timax: 15, tapfrq: 20 },
+    translate3: { forcing: 'off', fcor: 0, vtype: 'lamb', vmax: 40, rmax: 0.3, L: 4, usfc: 8, utop: 8, cd: 0.02, timax: 10, tapfrq: 15 },
+    spindown3: { forcing: 'off', fcor: 0, vtype: 'lamb', vmax: 40, rmax: 0.3, L: 4, cd: 0.02, timax: 10, tapfrq: 15 },
+    thermal3: { forcing: 'off', fcor: 0.005, L: 8, H: 8, bub_dt: 4, bub_rh: 2, bub_rv: 1, bub_zc: 1.2, bbc: 'free', sgs: 'smag', kconst: 5,
+      irdamp: 'on', zd: 6.5, dtmax: 5, timax: 20 },
   },
 };
 function presetParams(kind, name) {
-  const base = kind === 'axi' ? AXI_BASE : PLANE_BASE;
+  const base = kind === 'axi' ? AXI_BASE : XYZ_BASE;
   return Object.assign({}, base, PRESETS[kind][name] || {}, { preset: name });
 }
 
@@ -1172,18 +1347,18 @@ function presetParams(kind, name) {
 (function () {
 'use strict';
 const $ = (id) => document.getElementById(id);
-const MODELS = { axi: Core.AxiModel, plane: Core.PlaneModel };
+const MODELS = { axi: Core.AxiModel, xyz: Core.Model3D };
 const MAX_STORE_BYTES = 300e6;   // memory budget for saved frames
 const COMPUTE_BUDGET_MS = 28;    // compute time per animation frame
 const RENDER_EVERY_MS = 70;      // redraw interval while running
 
 const state = {
   kind: 'axi',
-  params: { axi: presetParams('axi', 'tornado'), plane: presetParams('plane', 'multivortex') },
+  params: { axi: presetParams('axi', 'tornado'), xyz: presetParams('xyz', 'tornado3') },
   model: null, running: false,
   frames: [], tapEff: 0, nextOut: 0, series: [], nextTs: 0,
   live: true, shown: 0, lockRange: null, lastRender: 0, stepsWindow: [], frameCache: null,
-  view: { axi: { field: 'v', ts: 'vmax', prof: 'rwind' }, plane: { field: 'zeta', ts: 'smax', prof: 'azv' } },
+  view: { axi: { field: 'v', ts: 'vmax', prof: 'rwind', contour: 'psi' }, xyz: { field: 'zeta', ts: 'sfcmax', prof: 'az', contour: 'w' } },
 };
 
 // ---------------------------------------------------------------------------
@@ -1327,7 +1502,6 @@ function resetModel() {
   state.frames = []; state.series = []; state.tapEff = p.tapfrq; state.nextOut = 0; state.nextTs = 0;
   state.live = true; state.lockRange = null; $('optLock').checked = false; state.frameCache = null;
   if (state.model.track) state.model.track.length = 0;
-  if (state.kind === 'plane') $('optTrack').checked = ['single', 'two'].includes(p.init);
   saveFrame(); recordSeries();
   setupViewControls();
   render(true);
@@ -1421,11 +1595,16 @@ function setupViewControls() {
   const ps = $('profSel'); ps.innerHTML = '';
   for (const [k, t] of Object.entries(profileKinds())) ps.add(new Option(t.label, k));
   ps.value = v.prof;
+  const cs = $('contourSel'); cs.innerHTML = '';
+  const copts = state.kind === 'axi' ? [['none', 'None'], ['psi', 'Streamlines (ψ)'], ['w', 'w'], ['zeta', 'ζ'], ['p', 'p′'], ['th', 'θ′']]
+                                     : [['none', 'None'], ['w', 'w'], ['zeta', 'ζ'], ['p', 'p′'], ['th', 'θ′']];
+  for (const [k, t] of copts) cs.add(new Option(t, k));
+  cs.value = v.contour;
   const vc = $('varChecks'); vc.innerHTML = '';
-  for (const [k, d] of Object.entries(fieldDefs())) {
-    const l = document.createElement('label'); const c = document.createElement('input'); c.type = 'checkbox'; c.checked = true; c.value = k;
+  for (const [k, nc, long] of exportVars()) {
+    const l = document.createElement('label'); const c = document.createElement('input'); c.type = 'checkbox'; c.checked = state.kind !== 'axi' || ['ucart', 'vcart', 'w', 'spd', 'zeta', 'p', 'th', 'tr'].includes(k); c.value = k;
     c.addEventListener('change', updateNc3Size);
-    l.append(c, document.createTextNode(d.nc)); l.title = d.label; vc.appendChild(l);
+    l.append(c, document.createTextNode(nc)); l.title = long; vc.appendChild(l);
   }
   updateProfPos();
 }
@@ -1460,17 +1639,47 @@ function fieldRange(f, signed) {
   let lo = Infinity, hi = -Infinity;
   for (let k = 0; k < f.length; k++) { const v = f[k]; if (v < lo) lo = v; if (v > hi) hi = v; }
   if (signed) { const a = Math.max(Math.abs(lo), Math.abs(hi)) || 1e-12; return [-a, a]; }
-  if (hi - lo < 1e-12) hi = lo + 1e-12;
+  if (hi - lo < 1e-9 * Math.max(1, Math.abs(lo))) { const d = 0.05 * Math.abs(lo) || 1e-6; lo -= d; hi += d; }   // constant field
   return [lo, hi];
 }
+// Which slice of a 3D frame is shown
+function sliceInfo(fr) {
+  const o = $('sliceSel').value, pos = Number($('slicePos').value) / 1000;
+  if (o === 'h') { const k = Math.round(pos * (fr.nz - 1)); return { o, idx: k, label: `z = ${(fr.z[k] / 1000).toFixed(2)} km` }; }
+  const n = o === 'xz' ? fr.ny : fr.nx;
+  let idx = Math.round(pos * (n - 1));
+  if ($('optFollow').checked) {
+    const c = Core.vortexCenter(fr.fields.zeta.subarray(0, fr.nx * fr.ny), fr.nx, fr.x[1] - fr.x[0]);
+    idx = Math.round(o === 'xz' ? c.j : c.i) % n;
+  }
+  return { o, idx, label: `${o === 'xz' ? 'y' : 'x'} = ${((o === 'xz' ? fr.y : fr.x)[idx] / 1000).toFixed(2)} km` };
+}
+// 2D view of a frame: the r–z frame itself, or a slice through a 3D frame
+function viewFrame(fr) {
+  if (fr.kind === 'axi') return Object.assign({}, fr, { vec: ['u', 'w'], xn: 'r', yn: 'z', title: '' });
+  const s = sliceInfo(fr), nx = fr.nx, ny = fr.ny, nz = fr.nz, nh = nx * ny, out = {};
+  $('slicePosOut').textContent = s.label;
+  if (s.o === 'h') {
+    for (const k in fr.fields) out[k] = fr.fields[k].subarray(s.idx * nh, (s.idx + 1) * nh);
+    return { kind: 'slice', orient: 'h', t: fr.t, nx, ny, x: fr.x, y: fr.y, fields: out, vec: ['u', 'v'], xlabel: 'x (km)', ylabel: 'y (km)', xn: 'x', yn: 'y', title: s.label };
+  }
+  const xz = s.o === 'xz', m = xz ? nx : ny;
+  for (const k in fr.fields) {
+    const f = fr.fields[k], a = new Float32Array(m * nz);
+    for (let kk = 0; kk < nz; kk++) for (let q = 0; q < m; q++) a[kk * m + q] = f[kk * nh + (xz ? s.idx * nx + q : q * nx + s.idx)];
+    out[k] = a;
+  }
+  return { kind: 'slice', orient: s.o, t: fr.t, nx: m, ny: nz, x: xz ? fr.x : fr.y, y: fr.z, fields: out, vec: [xz ? 'u' : 'v', 'w'],
+    xlabel: (xz ? 'x' : 'y') + ' (km)', ylabel: 'height (km)', xn: xz ? 'x' : 'y', yn: 'z', title: s.label };
+}
 function drawField() {
-  const fr = currentFrame(); if (!fr) return;
+  const fr0 = currentFrame(); if (!fr0) return;
+  const fr = viewFrame(fr0);
   const defs = fieldDefs(), key = $('fieldSel').value, def = defs[key], f = fr.fields[key];
   const axi = fr.kind === 'axi', mirror = axi && $('optMirror').checked;
-  const nx = fr.nx, ny = fr.ny;
-  const X0 = fr.x[0], X1 = fr.x[nx - 1], Y0 = fr.y[0], Y1 = fr.y[ny - 1];
-  const xmin = mirror ? -X1 : (axi ? 0 : 0), xmax = axi ? X1 : X1 + (fr.x[1] - fr.x[0]) / 2;
-  const ymin = axi ? 0 : 0, ymax = axi ? Y1 : Y1 + (fr.y[1] - fr.y[0]) / 2;
+  const nx = fr.nx, ny = fr.ny, dxg = fr.x[1] - fr.x[0], dyg = fr.y[1] - fr.y[0];
+  const xmin = mirror ? -fr.x[nx - 1] : 0, xmax = axi ? fr.x[nx - 1] : fr.x[nx - 1] + dxg / 2;
+  const ymin = 0, ymax = axi ? fr.y[ny - 1] : fr.y[ny - 1] + dyg / 2;
   const aspect = (xmax - xmin) / (ymax - ymin);
   const cv = $('fieldCanvas'), W = cv.parentElement.clientWidth;
   const ml = 56, mr = 92, mt = 30, mb = 42;
@@ -1503,7 +1712,7 @@ function drawField() {
   octx.putImageData(img, 0, 0);
   ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = 'high';
   if (axi) {
-    // node-centered: grid node i sits at x = X0 + i*dx; pixel centers line up with nodes
+    // node-centered: grid node i sits at x = i*dx; pixel centers line up with nodes
     const cw = pw / (cols - 1), chh = ph / (ny - 1);
     ctx.save(); ctx.beginPath(); ctx.rect(px, py, pw, ph); ctx.clip();
     ctx.drawImage(off, px - cw / 2, py - chh / 2, pw + cw, ph + chh); ctx.restore();
@@ -1513,11 +1722,11 @@ function drawField() {
   fieldGeom = { px, py, pw, ph, xmin, xmax, ymin, ymax, fr, key, mirror, axi };
   // overlays
   ctx.save(); ctx.beginPath(); ctx.rect(px, py, pw, ph); ctx.clip();
-  const gx = (i) => (axi ? fr.x[0] + i * (fr.x[1] - fr.x[0]) : (i + 0.5) * (fr.x[1] - fr.x[0]));
-  const gy = (j) => (axi ? fr.y[0] + j * (fr.y[1] - fr.y[0]) : (j + 0.5) * (fr.y[1] - fr.y[0]));
-  if ($('optContour').checked) drawContours(ctx, fr.fields.psi, nx, ny, (i) => toPx(gx(i)), (j) => toPy(gy(j)), mirror ? (i) => toPx(-gx(i)) : null);
+  const gx = (i) => fr.x[0] + i * dxg, gy = (j) => fr.y[0] + j * dyg;
+  const cf = $('contourSel').value;
+  if (cf !== 'none' && fr.fields[cf]) drawContours(ctx, fr.fields[cf], nx, ny, (i) => toPx(gx(i)), (j) => toPy(gy(j)), mirror ? (i) => toPx(-gx(i)) : null);
   if ($('optVectors').checked) drawVectors(ctx, fr, axi, mirror, toPx, toPy, pw, ph, xmin, xmax, ymin, ymax);
-  if (!axi && $('optTrack').checked && state.model && state.model.track) drawTrack(ctx, fr, toPx, toPy);
+  if (fr.orient === 'h' && $('optTrack').checked && state.model && state.model.track) drawTrack(ctx, fr, toPx, toPy);
   ctx.restore();
   // frame + axes
   ctx.strokeStyle = '#3a3d44'; ctx.lineWidth = 1; ctx.strokeRect(px + 0.5, py + 0.5, pw - 1, ph - 1);
@@ -1531,11 +1740,11 @@ function drawField() {
   ctx.textAlign = 'right'; ctx.textBaseline = 'middle';
   for (const t of yt) { const Y = toPy(t * 1000); if (Y < py - 1 || Y > py + ph + 1) continue; ctx.fillRect(px - 4, Y, 4, 1); ctx.fillText(tickLabel(t, ys), px - 7, Y); }
   ctx.textAlign = 'center'; ctx.textBaseline = 'alphabetic';
-  ctx.fillText(axi ? (mirror ? 'radius (km, mirrored about the axis)' : 'radius (km)') : 'x (km)', px + pw / 2, py + ph + 34);
-  ctx.save(); ctx.translate(px - 44, py + ph / 2); ctx.rotate(-Math.PI / 2); ctx.fillText(axi ? 'height (km)' : 'y (km)', 0, 0); ctx.restore();
+  ctx.fillText(axi ? (mirror ? 'radius (km, mirrored about the axis)' : 'radius (km)') : fr.xlabel, px + pw / 2, py + ph + 34);
+  ctx.save(); ctx.translate(px - 44, py + ph / 2); ctx.rotate(-Math.PI / 2); ctx.fillText(axi ? 'height (km)' : fr.ylabel, 0, 0); ctx.restore();
   // title
   ctx.fillStyle = '#efefef'; ctx.font = '600 13px system-ui, sans-serif'; ctx.textAlign = 'left';
-  ctx.fillText(`${def.label} (${def.units})`, px, 18);
+  ctx.fillText(`${def.label} (${def.units})${fr.title ? '  ·  slice at ' + fr.title : ''}`, px, 18);
   ctx.fillStyle = '#9c9c9c'; ctx.font = '12px system-ui, sans-serif'; ctx.textAlign = 'right';
   ctx.fillText(`t = ${fmtTime(fr.t)}${state.live ? '' : '  (saved frame)'}`, px + pw, 18);
   // colorbar
@@ -1587,16 +1796,16 @@ function marching(f, nx, ny, L, seg) {
   }
 }
 function sampleGrid(fr, name, x, y) { // bilinear sample at physical (x,y); x>=0 for axi
-  const f = fr.fields[name], nx = fr.nx, ny = fr.ny, axi = fr.kind === 'axi';
+  const f = fr.fields[name], nx = fr.nx, ny = fr.ny;
   const dx = fr.x[1] - fr.x[0], dy = fr.y[1] - fr.y[0];
-  let gi = axi ? x / dx : x / dx - 0.5, gj = axi ? y / dy : y / dy - 0.5;
+  let gi = (x - fr.x[0]) / dx, gj = (y - fr.y[0]) / dy;
   gi = Math.max(0, Math.min(nx - 1.0001, gi)); gj = Math.max(0, Math.min(ny - 1.0001, gj));
   const i = Math.floor(gi), j = Math.floor(gj), ti = gi - i, tj = gj - j;
   return (f[j * nx + i] * (1 - ti) + f[j * nx + i + 1] * ti) * (1 - tj) + (f[(j + 1) * nx + i] * (1 - ti) + f[(j + 1) * nx + i + 1] * ti) * tj;
 }
 function drawVectors(ctx, fr, axi, mirror, toPx, toPy, pw, ph, xmin, xmax, ymin, ymax) {
   const sp = 30, ncol = Math.max(4, Math.floor(pw / sp)), nrow = Math.max(3, Math.floor(ph / sp));
-  const uName = 'u', vName = axi ? 'w' : 'v';
+  const [uName, vName] = fr.vec;
   let vmax = 0; const uf = fr.fields[uName], vf = fr.fields[vName];
   for (let k = 0; k < uf.length; k++) vmax = Math.max(vmax, Math.hypot(uf[k], vf[k]));
   if (vmax <= 0) return;
@@ -1633,7 +1842,7 @@ function fieldHover(e) {
   const x = g.xmin + (mx - g.px) / g.pw * (g.xmax - g.xmin), y = g.ymax - (my - g.py) / g.ph * (g.ymax - g.ymin);
   const def = fieldDefs()[g.key], val = sampleGrid(g.fr, g.key, g.axi ? Math.abs(x) : x, y);
   ro.textContent = g.axi ? `r = ${(Math.abs(x) / 1000).toFixed(3)} km, z = ${(y / 1000).toFixed(3)} km: ${fmtNum(val)} ${def.units}`
-                         : `x = ${(x / 1000).toFixed(2)} km, y = ${(y / 1000).toFixed(2)} km: ${fmtNum(val)} ${def.units}`;
+                         : `${g.fr.xn} = ${(x / 1000).toFixed(2)} km, ${g.fr.yn} = ${(y / 1000).toFixed(2)} km: ${fmtNum(val)} ${def.units}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -1726,17 +1935,37 @@ function profileKinds() {
     zwind: { label: 'Vertical profile: winds v, u, w', pos: 'r' },
     zaxis: { label: 'Vertical profile on the axis: w', pos: null },
   } : {
-    azv: { label: 'Azimuthal mean about vortex center: tangential wind', pos: null },
-    azz: { label: 'Azimuthal mean about vortex center: vorticity', pos: null },
-    azp: { label: 'Azimuthal mean about vortex center: pressure', pos: null },
-    xu: { label: 'x-average vs y: u', pos: null },
-    xz: { label: 'x-average vs y: vorticity', pos: null },
+    az: { label: 'Azimuthal mean about vortex center: winds', pos: 'z' },
+    azp: { label: 'Azimuthal mean about vortex center: pressure p′', pos: 'z' },
+    azz: { label: 'Azimuthal mean about vortex center: vorticity ζ', pos: 'z' },
+    zmax: { label: 'Vertical profile: max ζ at each height', pos: null },
+    smaxz: { label: 'Vertical profile: max horizontal wind at each height', pos: null },
   };
 }
 function updateProfPos() {
   const k = profileKinds()[$('profSel').value]; const wrap = $('profPosWrap');
   if (!k || !k.pos) { wrap.style.display = 'none'; return; }
   wrap.style.display = ''; $('profPosLabel').textContent = k.pos === 'z' ? 'at height' : 'at radius';
+}
+// azimuthal means of a 3D frame at level k about the vortex center of that level
+function azimuthal3D(fr, k, kind) {
+  const nx = fr.nx, ny = fr.ny, nh = nx * ny, F = fr.fields, dx = fr.x[1] - fr.x[0], o = k * nh;
+  const cen = Core.vortexCenter(F.zeta.subarray(o, o + nh), nx, dx), nb = Math.floor(nx / 2);
+  const acc = [new Float64Array(nb), new Float64Array(nb), new Float64Array(nb)], cnt = new Float64Array(nb);
+  for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
+    let ddx = i - cen.i, ddy = j - cen.j;
+    if (ddx > nx / 2) ddx -= nx; if (ddx < -nx / 2) ddx += nx; if (ddy > ny / 2) ddy -= ny; if (ddy < -ny / 2) ddy += ny;
+    const rr = Math.hypot(ddx, ddy), b = Math.round(rr); if (b >= nb) continue;
+    const q = o + j * nx + i;
+    if (kind === 'az') {
+      const cs = rr > 0 ? ddx / rr : 0, sn = rr > 0 ? ddy / rr : 0;
+      acc[0][b] += -sn * F.u[q] + cs * F.v[q]; acc[1][b] += cs * F.u[q] + sn * F.v[q]; acc[2][b] += F.w[q];
+    } else acc[0][b] += kind === 'azp' ? F.p[q] : F.zeta[q];
+    cnt[b]++;
+  }
+  const x = [], ys = [[], [], []];
+  for (let b = 0; b < nb; b++) if (cnt[b]) { x.push(b * dx / 1000); for (let m = 0; m < 3; m++) ys[m].push(acc[m][b] / cnt[b]); }
+  return { x, ys };
 }
 function drawProfile() {
   const fr = currentFrame(); if (!fr) return;
@@ -1765,28 +1994,20 @@ function drawProfile() {
         series: [{ label: 'w', unit: 'm/s', color: c1, y: col(F.w) }] };
     }
   } else {
-    const dx = fr.x[1] - fr.x[0], L = nx * dx;
-    if (kind.startsWith('az')) {
-      // center = max vorticity point
-      const cen = Core.vortexCenter(F.zeta, nx, dx), ic = cen.i, jc = cen.j, nb = Math.floor(nx / 2);
-      const sum = new Float64Array(nb), cnt = new Float64Array(nb);
-      for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
-        let ddx = i - ic, ddy = j - jc; if (ddx > nx / 2) ddx -= nx; if (ddx < -nx / 2) ddx += nx; if (ddy > ny / 2) ddy -= ny; if (ddy < -ny / 2) ddy += ny;
-        const rr = Math.hypot(ddx, ddy), b = Math.round(rr); if (b >= nb) continue;
-        const k = j * nx + i;
-        const val = kind === 'azv' ? (rr > 0 ? (-ddy * F.u[k] + ddx * F.v[k]) / rr : 0) : kind === 'azz' ? F.zeta[k] : F.p[k];
-        sum[b] += val; cnt[b]++;
-      }
-      const x = [], y = []; for (let b = 0; b < nb; b++) if (cnt[b]) { x.push(b * dx / 1000); y.push(sum[b] / cnt[b]); }
-      const lab = kind === 'azv' ? ['tangential wind', 'm/s'] : kind === 'azz' ? ['vorticity', 's⁻¹'] : ['p′', 'hPa'];
-      cfg = { x, xlabel: 'radius from vortex center (km)', xname: 'r', xunit: 'km', zero: true, ylabel: `${lab[0]} (${lab[1]})`,
-        series: [{ label: lab[0], unit: lab[1], color: c1, y }] };
+    const nz = fr.nz, nh = nx * ny, zk = Array.from(fr.z, (v) => v / 1000);
+    if (K.pos === 'z') {
+      const k = Math.round(Number($('profPos').value) / 1000 * (nz - 1)); $('profPosOut').textContent = zk[k].toFixed(2) + ' km';
+      const a = azimuthal3D(fr, k, kind);
+      const base = { x: a.x, xlabel: 'radius from vortex center (km)', xname: 'r', xunit: 'km', zero: true };
+      if (kind === 'az') cfg = Object.assign(base, { ylabel: 'wind (m/s)', series: [
+        { label: 'tangential', unit: 'm/s', color: c1, y: a.ys[0] }, { label: 'radial', unit: 'm/s', color: c2, y: a.ys[1] }, { label: 'w', unit: 'm/s', color: c3, y: a.ys[2] }] });
+      else if (kind === 'azp') cfg = Object.assign(base, { ylabel: 'p′ (hPa)', series: [{ label: 'p′', unit: 'hPa', color: c1, y: a.ys[0] }] });
+      else cfg = Object.assign(base, { ylabel: 'ζ (s⁻¹)', series: [{ label: 'ζ', unit: 's⁻¹', color: c1, y: a.ys[0] }] });
     } else {
-      const f = kind === 'xu' ? F.u : F.zeta, x = [], y = [];
-      for (let j = 0; j < ny; j++) { let s = 0; for (let i = 0; i < nx; i++) s += f[j * nx + i]; x.push(fr.y[j] / 1000); y.push(s / nx); }
-      const lab = kind === 'xu' ? ['mean u', 'm/s'] : ['mean vorticity', 's⁻¹'];
-      cfg = { x, xlabel: 'y (km)', xname: 'y', xunit: 'km', zero: true, ylabel: `${lab[0]} (${lab[1]})`, series: [{ label: lab[0], unit: lab[1], color: c1, y }] };
-      void L;
+      const lev = (f, fn, init) => { const out = []; for (let k = 0; k < nz; k++) { let m = init; for (let q = k * nh; q < (k + 1) * nh; q++) m = fn(m, f[q]); out.push(m); } return out; };
+      const base = { x: zk, xlabel: 'height (km)', xname: 'z', xunit: 'km', zero: true };
+      if (kind === 'zmax') cfg = Object.assign(base, { ylabel: 'max ζ (s⁻¹)', series: [{ label: 'max ζ', unit: 's⁻¹', color: c1, y: lev(F.zeta, Math.max, -Infinity) }] });
+      else cfg = Object.assign(base, { ylabel: 'max horizontal wind (m/s)', series: [{ label: 'max wind', unit: 'm/s', color: c1, y: lev(F.spd, Math.max, 0) }] });
     }
   }
   drawLineChart('profCanvas', cfg);
@@ -1818,95 +2039,87 @@ function commonGatts(desc) {
   return [
     ['Conventions', 'CF-1.6'],
     ['title', 'VortexLab ' + desc],
-    ['source', 'VortexLab: simplified CM1-style ' + (state.kind === 'axi' ? 'axisymmetric Boussinesq vortex model' : '2D barotropic vorticity model')],
+    ['source', 'VortexLab: simplified CM1-style ' + (state.kind === 'axi' ? 'axisymmetric Boussinesq vortex model' : '3D Boussinesq vortex model')],
     ['history', 'Created ' + new Date().toISOString()],
     ['model_time_s', state.model.t],
     ...paramAtts(),
   ];
 }
 const TIME_ATTS = [['units', 'seconds since 2000-01-01 00:00:00'], ['long_name', 'time since start of simulation'], ['standard_name', 'time'], ['axis', 'T'], ['calendar', 'standard']];
-function exportNC() {
-  const frames = state.frames; if (!frames.length) return;
-  const vars = selectedVars(); if (!vars.length) { showMsg('Pick at least one variable to write.', true); return; }
-  const defs = fieldDefs(), f0 = frames[0], axi = state.kind === 'axi';
-  const xd = axi ? 'r' : 'x', yd = axi ? 'z' : 'y';
-  const spec = {
-    dims: [{ name: 'time', len: 0 }, { name: yd, len: f0.ny }, { name: xd, len: f0.nx }], numrecs: frames.length,
-    gatts: commonGatts(axi ? 'axisymmetric r-z output' : '2D x-y output'),
-    vars: [
-      { name: 'time', dims: ['time'], type: 'd', atts: TIME_ATTS, rec: (r) => Float64Array.of(frames[r].t) },
-      { name: xd, dims: [xd], type: 'f', atts: axi ? [['units', 'm'], ['long_name', 'radius'], ['axis', 'X']] : [['units', 'm'], ['long_name', 'x distance'], ['axis', 'X']], data: f0.x },
-      { name: yd, dims: [yd], type: 'f', atts: axi ? [['units', 'm'], ['long_name', 'height'], ['axis', 'Z'], ['positive', 'up']] : [['units', 'm'], ['long_name', 'y distance'], ['axis', 'Y']], data: f0.y },
-      ...vars.map((k) => ({ name: defs[k].nc, dims: ['time', yd, xd], type: 'f',
-        atts: [['units', defs[k].ncu || defs[k].units], ['long_name', defs[k].long]],
-        rec: (r) => frames[r].fields[k] })),
-    ],
-  };
-  try { download(Core.ncWrite(spec), `vortexlab_${state.kind}_${stamp()}.nc`, 'application/x-netcdf'); }
-  catch (e) { showMsg('NetCDF export failed: ' + e.message); }
+// Variables offered for the 3D NetCDF file: [field key, netcdf name, long name, units]
+function exportVars() {
+  const defs = fieldDefs(), out = [];
+  if (state.kind === 'axi') {
+    out.push(['ucart', 'u', 'x-component of wind', 'm s-1'], ['vcart', 'v', 'y-component of wind', 'm s-1']);
+    for (const k of ['w', 'v', 'u', 'spd', 'zeta', 'eta', 'p', 'th', 'M', 'K', 'tr']) out.push([k, defs[k].nc, defs[k].long, defs[k].ncu]);
+  } else {
+    for (const [k, d] of Object.entries(defs)) out.push([k, d.nc, d.long, d.ncu]);
+  }
+  return out;
 }
 function nc3Frames() {
   const sel = $('nc3Frames').value, fr = state.frames;
-  if (sel === 'shown') return [currentFrame()];
+  if (sel === 'shown' || !fr.length) return [currentFrame()];
   if (sel === 'every4') return fr.filter((_, i) => i % 4 === 0 || i === fr.length - 1);
   return fr;
 }
-const NC3_VARS = [['u', 'u', 'x-component of wind', 'm s-1'], ['v', 'v', 'y-component of wind', 'm s-1'], ['w', 'w', 'vertical velocity', 'm s-1'],
-  ['spd', 'speed', 'wind speed', 'm s-1'], ['zeta', 'zvort', 'vertical vorticity', 's-1'], ['p', 'prspert', 'pressure perturbation', 'hPa'],
-  ['th', 'thpert', 'potential temperature perturbation', 'K'], ['tr', 'tracer', 'passive tracer', '1']];
+function nc3Vars() { const sel = new Set(selectedVars()); return exportVars().filter(([k]) => sel.has(k)); }
 function nc3Dims() {
-  const f0 = state.frames[0]; const n = Number($('nc3Grid').value), stride = Math.ceil(f0.ny / 96);
-  const nz = Math.floor((f0.ny - 1) / stride) + 1;
-  return { n, stride, nz };
+  const f0 = currentFrame();
+  if (state.kind !== 'axi') return { nx: f0.nx, ny: f0.ny, nz: f0.nz };
+  const n = Number($('nc3Grid').value), stride = Math.ceil(f0.ny / 96);
+  return { nx: n, ny: n, nz: Math.floor((f0.ny - 1) / stride) + 1, n, stride };
 }
-function nc3Vars() { const sel = new Set(selectedVars()); return NC3_VARS.filter(([k]) => (k === 'u' || k === 'v') ? (sel.has('u') || sel.has('v')) : sel.has(k)); }
 function updateNc3Size() {
-  if (state.kind !== 'axi' || !state.frames.length) return;
-  const { n, nz } = nc3Dims(), nv = nc3Vars().length, nf = nc3Frames().length;
-  $('nc3Size').textContent = `≈ ${fmtBytes(n * n * nz * nv * 4 * nf)} (${nf} frame${nf > 1 ? 's' : ''}, ${n}×${n}×${nz})`;
+  if (!state.model) return;
+  const d = nc3Dims(), nv = nc3Vars().length, nf = nc3Frames().length;
+  $('nc3Size').textContent = `≈ ${fmtBytes(d.nx * d.ny * d.nz * nv * 4 * nf)} (${nf} frame${nf > 1 ? 's' : ''}, ${d.nx}×${d.ny}×${d.nz})`;
 }
 function export3D() {
-  if (state.kind !== 'axi' || !state.frames.length) return;
-  const frames = nc3Frames(), { n, stride, nz } = nc3Dims(), f0 = state.frames[0], vars = nc3Vars();
+  if (!state.model) return;
+  const frames = nc3Frames(), vars = nc3Vars();
   if (!vars.length) { showMsg('Pick at least one variable to write.', true); return; }
-  const R = f0.x[f0.nx - 1], nxr = f0.nx, dr = f0.x[1] - f0.x[0];
-  const xs = new Float32Array(n); for (let i = 0; i < n; i++) xs[i] = -R + 2 * R * i / (n - 1);
-  const zs = new Float32Array(nz); for (let k = 0; k < nz; k++) zs[k] = f0.y[k * stride];
-  // precompute interpolation weights
-  const N2 = n * n, i0 = new Int32Array(N2), wt = new Float32Array(N2), cs = new Float32Array(N2), sn = new Float32Array(N2);
-  for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) {
-    const x = xs[i], y = xs[j], r = Math.hypot(x, y), g = Math.min(nxr - 1.0001, r / dr), q = j * n + i;
-    i0[q] = Math.floor(g); wt[q] = g - i0[q]; cs[q] = r > 0 ? x / r : 1; sn[q] = r > 0 ? y / r : 0;
-  }
-  const build = (fr, key) => {
-    const out = new Float32Array(N2 * nz), F = fr.fields;
-    for (let k = 0; k < nz; k++) {
-      const o = k * stride * nxr;
-      for (let q = 0; q < N2; q++) {
-        const a = i0[q], t = wt[q], ix = o + a;
-        const s = (f) => f[ix] * (1 - t) + f[ix + 1] * t;
-        let val;
-        if (key === 'u') val = s(F.u) * cs[q] - s(F.v) * sn[q];
-        else if (key === 'v') val = s(F.u) * sn[q] + s(F.v) * cs[q];
-        else val = s(F[key]);
-        out[k * N2 + q] = val;
-      }
+  const axi = state.kind === 'axi', f0 = frames[0], d = nc3Dims();
+  let xs, ys, zs, rec, desc, xlong, ylong;
+  if (axi) {
+    const { n, stride, nz } = d, R = f0.x[f0.nx - 1], nxr = f0.nx, dr = f0.x[1] - f0.x[0];
+    xs = new Float32Array(n); for (let i = 0; i < n; i++) xs[i] = -R + 2 * R * i / (n - 1);
+    ys = xs; zs = new Float32Array(nz); for (let k = 0; k < nz; k++) zs[k] = f0.y[k * stride];
+    // interpolation weights from the r–z grid to the Cartesian grid
+    const N2 = n * n, i0 = new Int32Array(N2), wt = new Float32Array(N2), cs = new Float32Array(N2), sn = new Float32Array(N2);
+    for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) {
+      const x = xs[i], y = xs[j], r = Math.hypot(x, y), g = Math.min(nxr - 1.0001, r / dr), q = j * n + i;
+      i0[q] = Math.floor(g); wt[q] = g - i0[q]; cs[q] = r > 0 ? x / r : 1; sn[q] = r > 0 ? y / r : 0;
     }
-    return out;
-  };
+    rec = (fr, key) => {
+      const out = new Float32Array(N2 * nz), F = fr.fields;
+      for (let k = 0; k < nz; k++) {
+        const o = k * stride * nxr;
+        for (let q = 0; q < N2; q++) {
+          const ix = o + i0[q], t = wt[q], s = (f) => f[ix] * (1 - t) + f[ix + 1] * t;
+          out[k * N2 + q] = key === 'ucart' ? s(F.u) * cs[q] - s(F.v) * sn[q] : key === 'vcart' ? s(F.u) * sn[q] + s(F.v) * cs[q] : s(F[key]);
+        }
+      }
+      return out;
+    };
+    desc = '3D output (axisymmetric solution swept around the axis)'; xlong = 'x distance from vortex axis'; ylong = 'y distance from vortex axis';
+  } else {
+    xs = f0.x; ys = f0.y; zs = f0.z; rec = (fr, key) => fr.fields[key];
+    desc = '3D output (full 3D model, cell-centered values)'; xlong = 'x distance'; ylong = 'y distance';
+  }
   const spec = {
-    dims: [{ name: 'time', len: 0 }, { name: 'z', len: nz }, { name: 'y', len: n }, { name: 'x', len: n }], numrecs: frames.length,
-    gatts: commonGatts('3D output (axisymmetric solution swept around the axis)'),
+    dims: [{ name: 'time', len: 0 }, { name: 'z', len: zs.length }, { name: 'y', len: ys.length }, { name: 'x', len: xs.length }], numrecs: frames.length,
+    gatts: commonGatts(desc),
     vars: [
       { name: 'time', dims: ['time'], type: 'd', atts: TIME_ATTS, rec: (r) => Float64Array.of(frames[r].t) },
-      { name: 'x', dims: ['x'], type: 'f', atts: [['units', 'm'], ['long_name', 'x distance from vortex axis'], ['axis', 'X']], data: xs },
-      { name: 'y', dims: ['y'], type: 'f', atts: [['units', 'm'], ['long_name', 'y distance from vortex axis'], ['axis', 'Y']], data: xs },
-      { name: 'z', dims: ['z'], type: 'f', atts: [['units', 'm'], ['long_name', 'height'], ['axis', 'Z'], ['positive', 'up']], data: zs },
-      ...vars.map(([k, nc, long, u]) => ({ name: nc, dims: ['time', 'z', 'y', 'x'], type: 'f', atts: [['units', u], ['long_name', long]], rec: (r) => build(frames[r], k) })),
+      { name: 'x', dims: ['x'], type: 'f', atts: [['units', 'm'], ['long_name', xlong], ['axis', 'X']], data: Float32Array.from(xs) },
+      { name: 'y', dims: ['y'], type: 'f', atts: [['units', 'm'], ['long_name', ylong], ['axis', 'Y']], data: Float32Array.from(ys) },
+      { name: 'z', dims: ['z'], type: 'f', atts: [['units', 'm'], ['long_name', 'height'], ['axis', 'Z'], ['positive', 'up']], data: Float32Array.from(zs) },
+      ...vars.map(([k, nc, long, u]) => ({ name: nc, dims: ['time', 'z', 'y', 'x'], type: 'f', atts: [['units', u], ['long_name', long]], rec: (r) => rec(frames[r], k) })),
     ],
   };
-  try { download(Core.ncWrite(spec), `vortexlab_axi3d_${stamp()}.nc`, 'application/x-netcdf'); }
-  catch (e) { showMsg('3D NetCDF export failed: ' + e.message); }
+  try { download(Core.ncWrite(spec), `vortexlab_${axi ? 'axi' : '3d'}_${stamp()}.nc`, 'application/x-netcdf'); }
+  catch (e) { showMsg('NetCDF export failed: ' + e.message); }
 }
 function exportCSV() {
   const defs = MODELS[state.kind].series;
@@ -1922,7 +2135,7 @@ function loadCfg(file) {
   file.text().then((t) => {
     const j = JSON.parse(t); if (!j.model || !MODELS[j.model] || !j.params) throw new Error('not a VortexLab settings file');
     state.kind = j.model; $('modelSel').value = j.model;
-    state.params[j.model] = Object.assign(presetParams(j.model, j.model === 'axi' ? 'tornado' : 'multivortex'), j.params);
+    state.params[j.model] = Object.assign(presetParams(j.model, j.model === 'axi' ? 'tornado' : 'tornado3'), j.params);
     setRunning(false); buildPanel(); resetModel(); renderNotes();
   }).catch((e) => showMsg('Could not load settings: ' + e.message));
 }
@@ -1940,14 +2153,17 @@ function renderNotes() {
     <li>Db/Dt = −N² w + diffusion, plus an optional steady buoyancy forcing (Fiedler-type “convective” updraft)</li>
   </ul>
   <p>Time stepping is 3-stage Runge–Kutta (Wicker–Skamarock, as in CM1) with an adaptive time step from the CFL target. Lower boundary: free-slip, no-slip, or semi-slip with drag. Pressure p′ is diagnosed from gradient-wind balance (integrated inward from the outer wall), so it shows the dynamic pressure drop of the vortex. The <strong>swirl</strong> is set by background rotation f relative to the forcing: low f gives a narrow, intense one-celled vortex; high f gives a broad two-celled vortex with a central downdraft.</p>
-  <p>Simplifications compared with CM1: no moisture or microphysics, no radiation, axisymmetric (no multiple vortices or 3D instabilities), Boussinesq, and a simple constant-K or Smagorinsky closure. Use the 2D horizontal model to look at non-axisymmetric behavior such as multiple-vortex breakdown.</p>` : `
-  <p><strong>2D horizontal model.</strong> Barotropic (single-layer) incompressible vorticity dynamics on a doubly periodic grid, the classic framework for multiple-vortex breakdown, polygonal eyewalls, vortex merger, shear-line rollup and β-drift:</p>
-  <ul><li>∂ζ/∂t = −J(ψ, ζ) − β v − r ζ + ν∇²ζ + 6th-order hyperdiffusion,  ∇²ψ = ζ,  u = −∂ψ/∂y, v = ∂ψ/∂x</li></ul>
-  <p>ψ is solved with FFTs; advection is the Arakawa Jacobian or CM1-style upwind schemes; time stepping is RK3 with adaptive dt. Pressure is diagnosed from the nonlinear balance equation. Because the domain is periodic, the domain-mean vorticity is removed, which shows up as a very weak opposite-signed background.</p>
-  <p>Simplifications: no vertical structure, no stretching or tilting, no thermodynamics. Use the axisymmetric model for vertical structure.</p>`) + `
+  <p>Simplifications compared with CM1: no moisture or microphysics, no radiation, axisymmetric (no multiple vortices or 3D instabilities), Boussinesq, and a simple constant-K or Smagorinsky closure. Use the full 3D model to look at non-axisymmetric behavior such as multiple-vortex breakdown or a translating vortex.</p>` : `
+  <p><strong>Full 3D model.</strong> Dry, Boussinesq, incompressible flow on a staggered (Arakawa C) grid like CM1's, periodic in x and y, with a rigid ground and lid. Prognostic variables: u, v, w, buoyancy b and a passive tracer.</p>
+  <ul>
+    <li>Du/Dt = −∇φ + f k×(u − U<sub>base</sub>) + b k + turbulent diffusion,  ∇·u = 0</li>
+    <li>Db/Dt = −N² w + diffusion, plus the optional steady buoyancy forcing that drives a “convective” updraft</li>
+  </ul>
+  <p>Each RK3 stage ends with a pressure projection (FFT in x and y, tridiagonal solve in z) that keeps the flow non-divergent; p′ is that pressure relative to the mean at each height. Advection is CM1-style 5th- or 3rd-order upwind, plus optional 6th-order hyperdiffusion, Rayleigh damping near the lid, and constant-K or Smagorinsky turbulence. Diffusion, drag and damping are computed once per step (as CM1 does with its “slow” tendencies). A base wind U(z) makes the vortex translate; random noise breaks the symmetry so multiple vortices can form at high swirl.</p>
+  <p>Use the <strong>Slice</strong> controls above the plot to look at horizontal (x–y) cuts at any height or vertical cuts through the vortex. The 3D grid is coarse (a browser is not a supercomputer): 32×32×24 runs in real time, 64×64×32 is several times slower. Simplifications: no moisture or microphysics, Boussinesq, periodic sides.</p>`) + `
   <h2>Opening the .nc files</h2>
   <ul>
-    <li><strong>VisIt:</strong> File → Open, pick the .nc file (the NetCDF reader opens it). Add a Pseudocolor plot of any variable; time steps come from the <code>time</code> record dimension. For the 3D file, try Volume, Contour (isosurfaces of speed or zvort) and Streamline plots using the vector expression <code>{u, v, w}</code>.</li>
+    <li><strong>VisIt:</strong> File → Open, pick the .nc file. Add → Pseudocolor → any variable (zvort, winterp, …), then Operators → Slicing → <em>Slice</em>: set the normal to Z (horizontal cut) or X / Y (vertical cut) and the origin to the height or position you want; untick “Project to 2D” to see the slice in 3D. Draw. Time steps come from the <code>time</code> record dimension (use the time slider). Also try Contour (isosurfaces of zvort or speed), Volume, and Streamline with the vector expression <code>{u, v, w}</code> (axisymmetric file) or <code>{uinterp, vinterp, winterp}</code> (3D model file).</li>
     <li><strong>ParaView:</strong> open with the “NetCDF CF Reader” (or “NetCDF Reader”), click Apply, then use Slice, Contour or Stream Tracer.</li>
     <li><strong>Panoply / ncview:</strong> quick 2D looks without setup.</li>
     <li><strong>Python:</strong> <code>xarray.open_dataset("file.nc")</code>. Every slider value is stored as a global attribute (<code>param_*</code>), so a file records how it was made.</li>
@@ -1971,7 +2187,10 @@ function init() {
   $('tsSel').addEventListener('change', (e) => { state.view[state.kind].ts = e.target.value; drawTimeSeries(); });
   $('profSel').addEventListener('change', (e) => { state.view[state.kind].prof = e.target.value; updateProfPos(); drawProfile(); });
   $('profPos').addEventListener('input', drawProfile);
-  for (const id of ['cmapSel', 'optContour', 'optVectors', 'optMirror', 'optTrack', 'optLock']) $(id).addEventListener('change', () => render());
+  for (const id of ['cmapSel', 'optVectors', 'optMirror', 'optTrack', 'optLock', 'optFollow']) $(id).addEventListener('change', () => render());
+  $('contourSel').addEventListener('change', (e) => { state.view[state.kind].contour = e.target.value; render(); });
+  $('sliceSel').addEventListener('change', (e) => { $('slicePos').value = e.target.value === 'h' ? 0 : 500; state.lockRange = null; render(); });
+  $('slicePos').addEventListener('input', () => render());
   $('frameSlider').addEventListener('input', () => { state.live = false; $('liveBtn').classList.remove('on'); render(); });
   $('liveBtn').addEventListener('click', () => { state.live = true; $('liveBtn').classList.add('on'); state.frameCache = null; updateFrameSlider(); render(); });
   $('fieldCanvas').addEventListener('mousemove', fieldHover);
@@ -1980,7 +2199,6 @@ function init() {
     $(c).addEventListener('mousemove', (e) => chartHover(c, t, e));
     $(c).addEventListener('mouseleave', () => { $(t).style.display = 'none'; redrawCharts(); });
   }
-  $('ncBtn').addEventListener('click', exportNC);
   $('nc3Btn').addEventListener('click', export3D);
   $('nc3Grid').addEventListener('change', updateNc3Size);
   $('nc3Frames').addEventListener('change', updateNc3Size);
@@ -1993,7 +2211,7 @@ function init() {
   buildPanel(); resetModel(); renderNotes();
   requestAnimationFrame(loop);
 }
-window.VortexLab = { state, exportNC, export3D };
+window.VortexLab = { state, export3D };
 init();
 })();
 
