@@ -36,6 +36,7 @@ both builds give the same results to within single-precision rounding.
 | `VL.exe --advanced` | Same as `--namelist` |
 | `VL.exe --namelist myrun.input` | Runs from another namelist file |
 | `--out DIR`, `--device N` | Folder for the run folders (default `output`); which GPU to use |
+| `--no-nc` | Skip the NetCDF (`.nc`) file; the time series, settings and movies are still written. Works with the menu too (`VL.exe --no-nc`) |
 
 If the namelist file doesn't exist, `VL.exe` writes a commented template you can edit.
 `namelist.input` in this folder is an example. Press **Ctrl+C** to stop a run early; the

@@ -26,8 +26,9 @@
 #include <iostream>
 #include <string>
 
-static const char* VL_VERSION = "2.0";
+static const char* VL_VERSION = "2.1";
 static volatile sig_atomic_t g_stop = 0;
+static bool g_noNc = false;   // --no-nc: skip the NetCDF file (and the VisIt files that open it)
 static void onSigint(int) { g_stop = 1; }
 
 // ----------------------------------------------------------------- helpers ----
@@ -133,8 +134,9 @@ static void printSummary(const Params& p, const DeviceInfo& dev) {
 #else
   (void)dev; printf("  %s Needs about %s of memory\n", ui::dot(), fmtMB(need).c_str());
 #endif
-  printf("  %s Output: %d variable%s x %.0f frames (every %g s) = about %s of NetCDF\n", ui::dot(), nv, nv == 1 ? "" : "s", frames, p.tapfrq,
-         fmtMB(nv * g.cells * 4.0 * frames).c_str());
+  if (g_noNc) printf("  %s Output: no NetCDF file (--no-nc); the time series, settings and movies are still written\n", ui::dot());
+  else printf("  %s Output: %d variable%s x %.0f frames (every %g s) = about %s of NetCDF\n", ui::dot(), nv, nv == 1 ? "" : "s", frames, p.tapfrq,
+              fmtMB(nv * g.cells * 4.0 * frames).c_str());
   if (p.forcing > 0.5)
     printf("  %s Updraft forcing from %.2f to %.2f km high (%.2f m/s2 at its middle, %.2f km radius)\n", ui::dot(),
            std::max(0.0, p.fzc - p.fdep / 2), p.fzc + p.fdep / 2, p.fB, p.frad);
@@ -390,13 +392,13 @@ static int run(const Params& p, const std::string& outDir, bool interactive) {
   std::vector<NcWriter::Var3> v3;
   for (int vi : vars) { auto& o = outVars()[vi]; v3.push_back({ o.nc, { { "units", true, o.units, 0 }, { "long_name", true, o.longname, 0 } } }); }
   NcWriter nc;
-  if (!nc.open(ncName, NX, NY, NZ, xs, ys, zs, g, v3)) { fprintf(stderr, "  %s Cannot create %s\n", ui::bang(), ncName.c_str()); return 1; }
+  if (!g_noNc && !nc.open(ncName, NX, NY, NZ, xs, ys, zs, g, v3)) { fprintf(stderr, "  %s Cannot create %s\n", ui::bang(), ncName.c_str()); return 1; }
   FILE* csv = fopen(csvName.c_str(), "w");
   if (!csv) { fprintf(stderr, "  %s Cannot create %s\n", ui::bang(), csvName.c_str()); return 1; }
   fprintf(csv, "time_s,dt_s,step,max_wind_sfc_ms,max_wind_ms,max_zeta_sfc_s-1,max_zeta_s-1,min_pprime_hPa,max_w_ms,min_w_ms,mean_ke_m2s-2,center_x_km,center_y_km\n");
   writeNamelist(nmlName, p);
   bool hasFog = false; for (int vi : vars) if (std::string(outVars()[vi].nc) == "fog") hasFog = true;
-  writeVisitFiles(base, ncName, p, hasFog);
+  if (!g_noNc) writeVisitFiles(base, ncName, p, hasFog);
 
   // movies (movieList()): each one is its own ffmpeg; the map movies update their swaths after every step
   struct Movie { int kind; std::string name; FILE* f; long frames; };
@@ -446,6 +448,7 @@ static int run(const Params& p, const std::string& outDir, bool interactive) {
 
   std::vector<float> host(n);
   auto writeFrame = [&]() {
+    if (g_noNc) return;
     nc.beginRecord(m.t);
     for (int vi : vars) { to_host(host.data(), m.fbuf + (long)vi * n, n); nc.writeField(host.data()); }
     nc.endRecord();
@@ -458,7 +461,9 @@ static int run(const Params& p, const std::string& outDir, bool interactive) {
 
   const double tEnd = p.timax * 60, tap = p.tapfrq, dDiag = tap / 8;
   ui::section("Run");
-  printf("  Writing %s%s%s\n          %s%s%s\n          %s%s%s\n", ui::gray(), ncName.c_str(), ui::rst(), ui::gray(), csvName.c_str(), ui::rst(), ui::gray(), nmlName.c_str(), ui::rst());
+  printf("  Writing ");
+  if (!g_noNc) printf("%s%s%s\n          ", ui::gray(), ncName.c_str(), ui::rst());
+  printf("%s%s%s\n          %s%s%s\n", ui::gray(), csvName.c_str(), ui::rst(), ui::gray(), nmlName.c_str(), ui::rst());
   for (auto& mv : movies) printf("          %s%s%s\n", ui::gray(), mv.name.c_str(), ui::rst());
   printf("  Press %sCtrl+C%s to stop early (the files stay valid).\n\n", ui::bold(), ui::rst());
   printf("%s   time (m:s)   dt (s)    step  max wind   max w   min w   min p'   max zeta   steps/s   frame%s\n", ui::accent(), ui::rst());
@@ -507,7 +512,7 @@ static int run(const Params& p, const std::string& outDir, bool interactive) {
   fclose(csv); const int recs = nc.records(); nc.close();
   printf("\n  %s%s%s%s at t = %s after %ld steps (%.1f s of computing, %.1f steps/s).\n", ui::bold(), g_stop || m.blown ? ui::value() : ui::strong(),
          g_stop ? "Stopped" : (m.blown ? "Ended" : "Finished"), ui::rst(), fmtTime(m.t).c_str(), m.nstep, el, el > 0 ? m.nstep / el : 0);
-  printf("  Wrote %d frames to %s\n", recs, ncName.c_str());
+  if (!g_noNc) printf("  Wrote %d frames to %s\n", recs, ncName.c_str());
   if (!movies.empty()) {
     printf("  Finishing the movies...\r"); fflush(stdout);
     for (auto& mv : movies) {
@@ -521,6 +526,7 @@ static int run(const Params& p, const std::string& outDir, bool interactive) {
   }
   sfc.release();
   fr.release();
+  if (!g_noNc) {
 #ifdef _WIN32
   ui::section("View it");
   printf("  To see the fog: double-click %s%s_open_in_visit.bat%s\n", ui::bold(), base.c_str(), ui::rst());
@@ -530,6 +536,7 @@ static int run(const Params& p, const std::string& outDir, bool interactive) {
   printf("  To see the fog:  %svisit -s %s_visit.py%s\n", ui::bold(), base.c_str(), ui::rst());
 #endif
   printf("  Slices: Add > Pseudocolor > zvort, then Operators > Slicing > Slice (normal Z = horizontal, X or Y = vertical).\n");
+  }
   m.release();
   signal(SIGINT, SIG_DFL);   // Ctrl+C quits again (in the menu)
   return m.blown ? 2 : 0;
@@ -541,6 +548,7 @@ static void usage() {
   printf("  VL.exe --namelist [file]    run from a namelist file (default: namelist.input)\n");
   printf("  VL.exe --advanced [file]    same as --namelist\n");
   printf("  Options:  --out DIR     folder for the run folders (default: output); each run gets its own folder in it\n");
+  printf("            --no-nc       do not write the NetCDF (.nc) file; the time series, settings and movies are still written\n");
   printf("            --device N    use GPU number N (default 0)\n");
   printf("            --help        this text\n\n");
   printf("If the namelist file does not exist, a commented template is written so you can edit it.\n");
@@ -559,6 +567,7 @@ int main(int argc, char** argv) {
       useNml = true;
       if (i + 1 < argc && argv[i + 1][0] != '-') nml = argv[++i];
     } else if (a == "--out" && i + 1 < argc) outDir = argv[++i];
+    else if (a == "--no-nc") g_noNc = true;
     else if (a == "--device" && i + 1 < argc) device = atoi(argv[++i]);
     else if (a == "--help" || a == "-h" || a == "/?") { usage(); return 0; }
     else { fprintf(stderr, "Unknown option '%s'\n\n", a.c_str()); usage(); return 1; }
