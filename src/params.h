@@ -36,7 +36,7 @@ struct Params {
   double fog_mode = 1, fog_patches = 8, fog_patch_size = 0.2, fog_patch_life = 180;
   double fog_depth = 0.03, fog_time = 60, fog_top = 1.2;
   // output
-  double tapfrq = 30, movie = 1, movie_frq = 5;
+  double tapfrq = 30, movie = 1, movie_frq = 2;
   std::string output_vars = "fog zvort winterp wspd";   // "all" writes every field (more than twice the size)
 };
 
@@ -115,7 +115,7 @@ inline const std::vector<ParamDef>& paramDefs() {
     { "tapfrq", "Output", "Output interval (saved 3D frames)", "tapfrq", "s", P_REAL, &Params::tapfrq, 0.001, 1e7, {} },
     { "movie", "Output", "Make an .mp4 of the fog as the run goes (needs ffmpeg)", "", "", P_CHOICE, &Params::movie, 0, 1,
       { { "off", "Off" }, { "on", "On" } } },
-    { "movie_frq", "Output", "Movie frame interval (the movie plays 24 frames per second)", "", "s", P_REAL, &Params::movie_frq, 0.01, 1e7, {} },
+    { "movie_frq", "Output", "Movie frame interval (the movie plays 60 frames per second)", "", "s", P_REAL, &Params::movie_frq, 0.01, 1e7, {} },
   };
   return d;
 }

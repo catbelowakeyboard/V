@@ -1,7 +1,7 @@
 // ============================================================================
-// Terminal look: colors, the logo, section rules and a progress bar.
-// Colors and Unicode are used only when stdout is a terminal that supports
-// them and NO_COLOR is not set; otherwise everything prints as plain ASCII
+// Terminal look: grayscale styles (plus yellow setting values), the logo,
+// section rules and a progress bar. Styles and Unicode are used only when
+// stdout is a terminal that supports them and NO_COLOR is not set; otherwise everything prints as plain ASCII
 // (so piped output and log files stay clean).
 // ============================================================================
 #pragma once
@@ -44,26 +44,20 @@ inline const char* S(const char* code) { return fancy() ? code : ""; }
 inline const char* rst() { return S("\033[0m"); }
 inline const char* bold() { return S("\033[1m"); }
 inline const char* gray() { return S("\033[90m"); }
-inline const char* cyan() { return S("\033[96m"); }
-inline const char* yellow() { return S("\033[93m"); }
-inline const char* green() { return S("\033[92m"); }
-inline const char* red() { return S("\033[91m"); }
-inline const char* magenta() { return S("\033[95m"); }
+inline const char* accent() { return S("\033[97m"); }    // bright white: numbers, headers, rules
+inline const char* value() { return S("\033[93m"); }     // yellow: setting values
+inline const char* strong() { return S("\033[1;97m"); }  // bold white: "Finished", frame numbers
+inline const char* alert() { return S("\033[7m"); }      // inverse: warnings
+inline const char* sub() { return S("\033[37m"); }       // light gray: group names
 inline const char* eol() { return S("\033[K"); }   // clear the rest of the line
-inline const char* bang() { return fancy() ? "\033[91m!\033[0m" : "!"; }
-inline const char* dot() { return fancy() ? "\033[96m\xE2\x80\xA2\033[0m" : "-"; }   // bullet
-inline std::string prompt(const std::string& text) {   // "  » text"
-  return fancy() ? "  \033[95m\xC2\xBB\033[0m " + text : "  " + text;
+inline const char* bang() { return fancy() ? "\033[7m!\033[0m" : "!"; }   // inverse "!" for errors
+inline const char* dot() { return fancy() ? "\033[37m\xE2\x80\xA2\033[0m" : "-"; }   // bullet
+inline std::string prompt(const std::string& text) {   // "  >> text"
+  return fancy() ? "  \033[1;97m\xC2\xBB\033[0m " + text : "  " + text;
 }
 
-// logo gradient: cyan -> blue -> violet across the columns
-inline void grad(double t, int& r, int& g, int& b) {
-  const int c[3][3] = { { 0, 225, 255 }, { 80, 140, 255 }, { 190, 90, 255 } };
-  const int k = t < 0.5 ? 0 : 1; const double u = t < 0.5 ? t * 2 : t * 2 - 1;
-  r = (int)(c[k][0] + u * (c[k + 1][0] - c[k][0])); g = (int)(c[k][1] + u * (c[k + 1][1] - c[k][1])); b = (int)(c[k][2] + u * (c[k + 1][2] - c[k][2]));
-}
-
-// "VORTEXLAB" in block letters. Code: # full block, [ ] { } box corners, | and = box lines.
+// "VORTEXLAB" in ASCII block letters (#), white fading to gray. The other symbols in the rows
+// mark where the shadow of the original block font was; they print as spaces.
 inline void logo(const char* version, const char* buildName, const std::string& device, bool deviceOk) {
   if (!fancy()) {
     printf("\n  ======================================================================\n");
@@ -85,27 +79,21 @@ inline void logo(const char* version, const char* buildName, const std::string& 
   for (auto row : rows) {
     printf("  ");
     for (int i = 0; row[i]; i++) {
-      int r, g, b; grad((double)i / (w - 1), r, g, b);
-      const char ch = row[i]; const char* s = " ";
-      switch (ch) {
-        case '#': s = "\xE2\x96\x88"; break; case '[': s = "\xE2\x95\x94"; break; case ']': s = "\xE2\x95\x97"; break;
-        case '{': s = "\xE2\x95\x9A"; break; case '}': s = "\xE2\x95\x9D"; break; case '|': s = "\xE2\x95\x91"; break;
-        case '=': s = "\xE2\x95\x90"; break;
-      }
-      if (ch == '#') printf("\033[38;2;%d;%d;%dm%s", r, g, b, s);
-      else if (ch != ' ') printf("\033[38;2;%d;%d;%dm%s", r / 2, g / 2, b / 2, s);   // the shadow, darker
-      else printf(" ");
+      const int g = 255 - (int)(135.0 * i / (w - 1));   // grayscale: white fading to gray
+      const char ch = row[i];
+      if (ch == '#') printf("\033[38;2;%d;%d;%dm#", g, g, g);
+      else printf(" ");   // the shadow characters are left out: clean # letters
     }
     printf("\033[0m\n");
   }
   printf("  \033[90m3D tornado & vortex model  \xC2\xB7  CM1-style  \xC2\xB7  \033[0m\033[1mv%s\033[0m\033[90m  \xC2\xB7  %s build\033[0m\n", version, buildName);
-  printf("  %s\xE2\x97\x8F\033[0m %s\n", deviceOk ? "\033[92m" : "\033[91m", device.c_str());
+  printf("  %s\xE2\x97\x8F\033[0m %s\n", deviceOk ? "\033[1;97m" : "\033[7m", device.c_str());
 }
 
 // "  -- Title ------------" (a colored rule in fancy mode)
 inline void section(const std::string& title) {
   if (!fancy()) { printf("\n  %s\n", title.c_str()); return; }
-  printf("\n  \033[96m\xE2\x94\x80\xE2\x94\x80 \033[1m%s\033[0m \033[96m", title.c_str());
+  printf("\n  \033[90m\xE2\x94\x80\xE2\x94\x80 \033[1;97m%s\033[0m \033[90m", title.c_str());
   for (int i = (int)title.size(); i < 70; i++) printf("\xE2\x94\x80");
   printf("\033[0m\n");
 }
@@ -116,7 +104,7 @@ inline std::string bar(double f) {
   const int n = 12, full = (int)(f * n + 0.5);
   std::string s;
   if (fancy()) {
-    s = "\033[96m"; for (int i = 0; i < full; i++) s += "\xE2\x96\x88";
+    s = "\033[97m"; for (int i = 0; i < full; i++) s += "\xE2\x96\x88";
     s += "\033[90m"; for (int i = full; i < n; i++) s += "\xE2\x96\x91";
     s += "\033[0m";
   } else {

@@ -68,10 +68,11 @@ static std::string findFfmpeg() {
 #endif
   return "";
 }
-// raw RGB frames on stdin -> H.264 .mp4 at 24 frames per second
+static const int kMovieFps = 60;   // movie playback rate (frames per second)
+// raw RGB frames on stdin -> high-quality H.264 .mp4 (CRF 16) at kMovieFps
 static FILE* openMovie(const std::string& ffmpeg, const std::string& out, int w, int h) {
   std::string cmd = "\"" + ffmpeg + "\" -loglevel error -y -f rawvideo -pix_fmt rgb24 -s " + std::to_string(w) + "x" + std::to_string(h) +
-                    " -r 24 -i - -c:v libx264 -crf 20 -pix_fmt yuv420p -movflags +faststart \"" + out + "\"";
+                    " -r " + std::to_string(kMovieFps) + " -i - -c:v libx264 -preset medium -crf 16 -pix_fmt yuv420p -movflags +faststart \"" + out + "\"";
 #ifdef _WIN32
   cmd = "\"" + cmd + "\"";   // cmd.exe drops the outer pair of quotes
   return _popen(cmd.c_str(), "wb");
@@ -127,7 +128,7 @@ static void printSummary(const Params& p, const DeviceInfo& dev) {
 #if VL_GPU
   const bool big = need > 0.95 * dev.freeBytes;
   printf("  %s Needs about %s of GPU memory (%s free)%s%s%s\n", ui::dot(), fmtMB(need).c_str(), fmtMB(dev.freeBytes).c_str(),
-         big ? ui::red() : "", big ? "  <-- TOO LARGE: lower nx, ny or nz" : "", big ? ui::rst() : "");
+         big ? ui::alert() : "", big ? "  <-- TOO LARGE: lower nx, ny or nz" : "", big ? ui::rst() : "");
 #else
   (void)dev; printf("  %s Needs about %s of memory\n", ui::dot(), fmtMB(need).c_str());
 #endif
@@ -137,7 +138,7 @@ static void printSummary(const Params& p, const DeviceInfo& dev) {
     printf("  %s Domain follows the storm at %g m/s in x (the mean of usfc and utop)\n", ui::dot(), 0.5 * (p.usfc + p.utop));
   if (p.movie > 0.5) {
     const double mf = floor(p.timax * 60 / p.movie_frq + 1e-9) + 1;
-    printf("  %s Movie: %.0f frames (every %g s) = %.1f s of video at 24 frames per second\n", ui::dot(), mf, p.movie_frq, mf / 24);
+    printf("  %s Movie: %.0f frames (every %g s) = %.1f s of video at %d frames per second\n", ui::dot(), mf, p.movie_frq, mf / kMovieFps, kMovieFps);
   }
 }
 
@@ -146,11 +147,11 @@ static void printSettings(const Params& p) {
   const char* group = ""; int i = 0;
   for (auto& d : paramDefs()) {
     i++;
-    if (strcmp(group, d.group) != 0) { group = d.group; printf("   %s%s%s\n", ui::magenta(), group, ui::rst()); }
+    if (strcmp(group, d.group) != 0) { group = d.group; printf("   %s%s%s\n", ui::sub(), group, ui::rst()); }
     std::string v = fmtVal(d, p); if (*d.unit) v += std::string(" ") + d.unit;
-    printf("   %s%3d%s  %s%-14s%s = %s%-14s%s %s%s%s\n", ui::cyan(), i, ui::rst(), ui::bold(), d.key, ui::rst(), ui::yellow(), v.c_str(), ui::rst(), ui::gray(), d.label, ui::rst());
+    printf("   %s%3d%s  %s%-14s%s = %s%-14s%s %s%s%s\n", ui::accent(), i, ui::rst(), ui::bold(), d.key, ui::rst(), ui::value(), v.c_str(), ui::rst(), ui::gray(), d.label, ui::rst());
   }
-  printf("   %s%3d%s  %s%-14s%s = %s%-14s%s %s%s%s\n", ui::cyan(), i + 1, ui::rst(), ui::bold(), "output_vars", ui::rst(), ui::yellow(), p.output_vars.c_str(), ui::rst(), ui::gray(), "3D fields to write (all, or a list)", ui::rst());
+  printf("   %s%3d%s  %s%-14s%s = %s%-14s%s %s%s%s\n", ui::accent(), i + 1, ui::rst(), ui::bold(), "output_vars", ui::rst(), ui::value(), p.output_vars.c_str(), ui::rst(), ui::gray(), "3D fields to write (all, or a list)", ui::rst());
 }
 
 static bool editSetting(Params& p, int num) {
@@ -183,32 +184,35 @@ static bool editSetting(Params& p, int num) {
 }
 
 // Interactive menu. Returns true to run with the chosen settings.
-static bool menu(Params& p, const DeviceInfo& dev) {
-  ui::section("Pick a starting point");
-  const auto& pl = presetList();
-  for (size_t i = 0; i < pl.size(); i++) printf("   %s%zu%s  %s\n", ui::cyan(), i + 1, ui::rst(), pl[i].label);
-  printf("   %s%zu%s  Load settings from a namelist file\n", ui::cyan(), pl.size() + 1, ui::rst());
-  printf("   %sq%s  Quit\n", ui::cyan(), ui::rst());
-  for (;;) {
-    std::string c = ask("\n" + ui::prompt("Choice [1]: "));
-    if (c == "q" || c == "Q") return false;
-    if (c.empty()) c = "1";
-    char* end; long k = strtol(c.c_str(), &end, 10);
-    if (*end == 0 && k >= 1 && k <= (long)pl.size()) { applyPreset(p, pl[k - 1].key); break; }
-    if (*end == 0 && k == (long)pl.size() + 1) {
-      std::string f = ask(ui::prompt("Namelist file [namelist.input]: ")); if (f.empty()) f = "namelist.input";
-      std::string err; std::vector<std::string> warn; Params q;
-      if (!readNamelist(f, q, err, warn)) { printf("  %s %s\n", ui::bang(), err.c_str()); continue; }
-      for (auto& w : warn) printf("  note: %s\n", w.c_str());
-      p = q; break;
+// pick: start by choosing a preset; otherwise go straight to the current settings.
+static bool menu(Params& p, const DeviceInfo& dev, bool pick = true) {
+  if (pick) {
+    ui::section("Pick a starting point");
+    const auto& pl = presetList();
+    for (size_t i = 0; i < pl.size(); i++) printf("   %s%zu%s  %s\n", ui::accent(), i + 1, ui::rst(), pl[i].label);
+    printf("   %s%zu%s  Load settings from a namelist file\n", ui::accent(), pl.size() + 1, ui::rst());
+    printf("   %sq%s  Quit\n", ui::accent(), ui::rst());
+    for (;;) {
+      std::string c = ask("\n" + ui::prompt("Choice [1]: "));
+      if (c == "q" || c == "Q") return false;
+      if (c.empty()) c = "1";
+      char* end; long k = strtol(c.c_str(), &end, 10);
+      if (*end == 0 && k >= 1 && k <= (long)pl.size()) { applyPreset(p, pl[k - 1].key); break; }
+      if (*end == 0 && k == (long)pl.size() + 1) {
+        std::string f = ask(ui::prompt("Namelist file [namelist.input]: ")); if (f.empty()) f = "namelist.input";
+        std::string err; std::vector<std::string> warn; Params q;
+        if (!readNamelist(f, q, err, warn)) { printf("  %s %s\n", ui::bang(), err.c_str()); continue; }
+        for (auto& w : warn) printf("  note: %s\n", w.c_str());
+        p = q; break;
+      }
+      printf("  %s Type a number from the list, or q\n", ui::bang());
     }
-    printf("  %s Type a number from the list, or q\n", ui::bang());
   }
   for (;;) {
     printSettings(p);
     printf("\n"); printSummary(p, dev);
     printf("\n  Type a setting number to change it, or:  %sr%s run   %ss%s save as namelist.input   %sp%s other preset   %sq%s quit\n",
-           ui::green(), ui::rst(), ui::cyan(), ui::rst(), ui::cyan(), ui::rst(), ui::cyan(), ui::rst());
+           ui::strong(), ui::rst(), ui::accent(), ui::rst(), ui::accent(), ui::rst(), ui::accent(), ui::rst());
     std::string c = ask(ui::prompt(""));
     if (c.empty()) continue;
     if (c == "q" || c == "Q") return false;
@@ -414,7 +418,7 @@ static int run(const Params& p, const std::string& outDir, bool interactive) {
   printf("  Writing %s%s%s\n          %s%s%s\n          %s%s%s\n", ui::gray(), ncName.c_str(), ui::rst(), ui::gray(), csvName.c_str(), ui::rst(), ui::gray(), nmlName.c_str(), ui::rst());
   if (mov) printf("          %s%s%s\n", ui::gray(), movName.c_str(), ui::rst());
   printf("  Press %sCtrl+C%s to stop early (the files stay valid).\n\n", ui::bold(), ui::rst());
-  printf("%s   time (m:s)   dt (s)    step  max wind   max w   min w   min p'   max zeta   steps/s   frame%s\n", ui::cyan(), ui::rst());
+  printf("%s   time (m:s)   dt (s)    step  max wind   max w   min w   min p'   max zeta   steps/s   frame%s\n", ui::accent(), ui::rst());
   printf("%s                                   (m/s)   (m/s)   (m/s)    (hPa)      (1/s)%s\n", ui::gray(), ui::rst());
 
   m.makeFrame(); Diag d = m.diagnostics(); csvRow(d); writeFrame(); movieFrame();
@@ -422,7 +426,7 @@ static int run(const Params& p, const std::string& outDir, bool interactive) {
   auto rowText = [&](const Diag& dd, double sps, const char* tail) {
     printf("  %10s  %7.3f  %6ld  %8.2f  %6.2f  %6.2f  %7.2f  %9.4f  %8.1f   %s", fmtTime(dd.t).c_str(), dd.dt, dd.step, dd.smax, dd.wmax, dd.wmin, dd.pmin, dd.zvmax, sps, tail);
   };
-  rowText(d, 0, ""); printf("%s1%s%s\n", ui::green(), ui::rst(), ui::eol());
+  rowText(d, 0, ""); printf("%s1%s%s\n", ui::strong(), ui::rst(), ui::eol());
   double nextOut = tap, nextDiag = dDiag, nextMovie = p.movie_frq; int frame = 1;
   signal(SIGINT, onSigint);
   while (m.t < tEnd - 1e-9 && !g_stop) {
@@ -445,7 +449,7 @@ static int run(const Params& p, const std::string& outDir, bool interactive) {
         writeFrame(); frame++;
         while (nextOut <= m.t + 1e-6) nextOut += tap;
         // pad to the width of the ETA text so the \r overwrite leaves no leftovers
-        char tail[64]; snprintf(tail, sizeof tail, "%s%-16d%s%s\n", ui::green(), frame, ui::rst(), ui::eol());
+        char tail[64]; snprintf(tail, sizeof tail, "%s%-16d%s%s\n", ui::strong(), frame, ui::rst(), ui::eol());
         printf("\r"); rowText(d, sps, tail);
       } else if (std::chrono::duration<double>(tn - tLast).count() > 0.25) {
         const double eta = m.t > 0 ? el * (tEnd - m.t) / m.t : 0;
@@ -457,13 +461,13 @@ static int run(const Params& p, const std::string& outDir, bool interactive) {
   dsync();
   const double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   fclose(csv); const int recs = nc.records(); nc.close();
-  printf("\n  %s%s%s%s at t = %s after %ld steps (%.1f s of computing, %.1f steps/s).\n", ui::bold(), g_stop || m.blown ? ui::yellow() : ui::green(),
+  printf("\n  %s%s%s%s at t = %s after %ld steps (%.1f s of computing, %.1f steps/s).\n", ui::bold(), g_stop || m.blown ? ui::value() : ui::strong(),
          g_stop ? "Stopped" : (m.blown ? "Ended" : "Finished"), ui::rst(), fmtTime(m.t).c_str(), m.nstep, el, el > 0 ? m.nstep / el : 0);
   printf("  Wrote %d frames to %s\n", recs, ncName.c_str());
   if (mov) {
     printf("  Finishing the movie...\r"); fflush(stdout);
     const int rc = closeMovie(mov);
-    printf("  %s %ld frames (%.1f s) to %s\n", rc == 0 ? "Wrote" : "ffmpeg reported a problem; wrote", movFrames, movFrames / 24.0, movName.c_str());
+    printf("  %s %ld frames (%.1f s) to %s\n", rc == 0 ? "Wrote" : "ffmpeg reported a problem; wrote", movFrames, (double)movFrames / kMovieFps, movName.c_str());
     if (interactive) {
       const std::string a = ask(ui::prompt("Keep the fog video? [Y/n]: "));
       if (a == "n" || a == "N") { std::error_code e; std::filesystem::remove(movName, e); printf("  Video deleted.\n"); }
@@ -480,6 +484,7 @@ static int run(const Params& p, const std::string& outDir, bool interactive) {
 #endif
   printf("  Slices: Add > Pseudocolor > zvort, then Operators > Slicing > Slice (normal Z = horizontal, X or Y = vertical).\n");
   m.release();
+  signal(SIGINT, SIG_DFL);   // Ctrl+C quits again (in the menu)
   return m.blown ? 2 : 0;
 }
 
@@ -539,8 +544,12 @@ int main(int argc, char** argv) {
 #endif
     return run(p, outDir, false);
   }
-  if (!menu(p, dev)) return 0;
-  const int rc = run(p, outDir, true);
-  ask("\n" + ui::prompt("Press Enter to exit."));
-  return rc;
+  // after each run, back to the menu with the same settings; q quits
+  for (bool pick = true;; pick = false) {
+    if (!menu(p, dev, pick)) return 0;
+    run(p, outDir, true);
+    g_stop = 0;   // a run stopped with Ctrl+C should not stop the next one
+    const std::string a = ask("\n" + ui::prompt("Press Enter to go back to the menu, or q to quit: "));
+    if (a == "q" || a == "Q") return 0;
+  }
 }

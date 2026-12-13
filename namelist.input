@@ -71,6 +71,6 @@
  ! ---- Output ----
   tapfrq       = 10,            ! Output interval (saved 3D frames) [s]  (CM1: tapfrq)
   movie        = 'on',          ! Make an .mp4 of the fog as the run goes (needs ffmpeg): off on
-  movie_frq    = 120,           ! Movie frame interval (the movie plays 24 frames per second) [s]
+  movie_frq    = 120,           ! Movie frame interval (the movie plays 60 frames per second) [s]
   output_vars  = ' fog zvort winterp wspd', ! which 3D fields to write: all, or a list of fog zvort winterp wspd uinterp vinterp prspert thpert kmh
  /

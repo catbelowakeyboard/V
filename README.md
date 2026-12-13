@@ -41,8 +41,9 @@ If the namelist file doesn't exist, `VL.exe` writes a commented template you can
 `namelist.input` in this folder is an example. Press **Ctrl+C** to stop a run early; the
 files written so far stay valid.
 
-In a terminal, `VL.exe` shows a colored logo, menus and a progress bar. When its output goes to
-a file or a pipe, or the `NO_COLOR` environment variable is set, it prints plain text instead.
+In a terminal, `VL.exe` shows a logo, grayscale menus (setting values in yellow) and a progress
+bar. When its output goes to a file or a pipe, or the `NO_COLOR` environment variable is set, it
+prints plain text instead. After a run it goes back to the menu with the same settings; `q` quits.
 
 ### Presets
 
@@ -97,8 +98,8 @@ Each run gets its own folder inside `output` (or the `--out` folder), named
 ### Movie
 
 With `movie = 'on'` (the default), VL.exe renders the fog in 3D every `movie_frq` seconds of
-the run (default 5 s) and saves it as an `.mp4` that plays 24 frames per second, so a
-20-minute run gives a 10-second movie (1280x720 on the GPU, 640x360 on the CPU build). It
+the run (default 2 s) and saves it as a high-quality `.mp4` that plays 60 frames per second,
+so a 20-minute run gives a 10-second movie (1920x1080 on the GPU, 640x360 on the CPU build). It
 needs [ffmpeg](https://ffmpeg.org/download.html): on the PATH, or `ffmpeg.exe` next to
 `VL.exe`. Without ffmpeg the run still works and just skips the movie. From the menu, VL.exe
 asks after the run whether to keep the video.

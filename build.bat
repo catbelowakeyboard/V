@@ -13,9 +13,9 @@ setlocal
 cd /d "%~dp0"
 set "MODE=%~1"
 
-rem --- colors (Windows 10+ consoles understand ANSI codes) and the logo ---
+rem --- grayscale styles (Windows 10+ consoles understand ANSI codes) and the logo ---
 for /f %%e in ('echo prompt $E^| cmd') do set "E=%%e"
-set "C=%E%[96m" & set "G=%E%[92m" & set "Y=%E%[93m" & set "R=%E%[91m" & set "D=%E%[90m" & set "B=%E%[1m" & set "N=%E%[0m"
+set "C=%E%[97m" & set "G=%E%[1;97m" & set "Y=%E%[37m" & set "R=%E%[7m" & set "D=%E%[90m" & set "B=%E%[1m" & set "N=%E%[0m"
 for /f "tokens=2 delims=:." %%c in ('chcp') do set "OLDCP=%%c"
 chcp 65001 >nul
 type "%~dp0src\banner.txt"

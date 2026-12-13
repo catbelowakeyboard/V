@@ -10,7 +10,7 @@
 
 struct FogRenderer {
 #if VL_GPU
-  static constexpr int W = 1280, H = 720;
+  static constexpr int W = 1920, H = 1080;
 #else
   static constexpr int W = 640, H = 360;   // smaller frames keep CPU runs quick
 #endif

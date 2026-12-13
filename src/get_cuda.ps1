@@ -25,7 +25,7 @@ try {
     $e = $manifest.$name.$plat
     if (-not $e) { throw "CUDA $Version has no $name for $plat" }
     $zip = Join-Path $tmp (Split-Path $e.relative_path -Leaf)
-    Write-Host ("        ({0}/{1}) " -f $i, $parts.Count) -ForegroundColor Cyan -NoNewline
+    Write-Host ("        ({0}/{1}) " -f $i, $parts.Count) -ForegroundColor White -NoNewline
     Write-Host ("{0,-12} {1,-9} {2,5:N0} MB  " -f $name, $manifest.$name.version, ($e.size / 1MB)) -NoNewline
     Invoke-WebRequest ($base + $e.relative_path) -OutFile $zip -UseBasicParsing
     if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $e.sha256) { throw "$name failed its SHA-256 check" }
@@ -34,9 +34,9 @@ try {
     Expand-Archive $zip -DestinationPath $out
     Get-ChildItem (Get-ChildItem $out -Directory)[0].FullName | Copy-Item -Destination $Dest -Recurse -Force
     Remove-Item $zip, $out -Recurse -Force
-    Write-Host "ok" -ForegroundColor Green
+    Write-Host "ok" -ForegroundColor White
   }
 } finally {
   Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
 }
-Write-Host "        CUDA $Version is ready in $Dest" -ForegroundColor Green
+Write-Host "        CUDA $Version is ready in $Dest" -ForegroundColor White
