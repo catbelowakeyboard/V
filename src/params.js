@@ -3,6 +3,18 @@
 // `cm1` is the closest CM1 namelist / init3d name, shown as a hint.
 // `reset: true` means changing it re-initializes the run.
 // ============================================================================
+// Text under the grid sliders: spacing, size and a warning for slow grids
+function axiGridInfo(p) {
+  const dr = p.R * 1000 / p.nr, dz = p.H * 1000 / p.nz, cells = p.nr * p.nz;
+  return { text: `${p.nr} × ${p.nz} = ${cells.toLocaleString()} points · dr = ${dr.toFixed(1)} m · dz = ${dz.toFixed(1)} m` + (cells > 20000 ? ' · large grid: slow' : ''), warn: cells > 20000 };
+}
+function xyzGridInfo(p) {
+  const dx = p.L * 1000 / p.nx, dz = p.H * 1000 / p.nz, cells = p.nx * p.ny * p.nz, mb = cells * 8 * 30 / 1e6;
+  const ly = p.L * p.ny / p.nx;
+  return { text: `${p.nx} × ${p.ny} × ${p.nz} = ${cells.toLocaleString()} cells · dx = dy = ${dx.toFixed(1)} m · dz = ${dz.toFixed(1)} m · domain ${p.L.toFixed(2)} × ${ly.toFixed(2)} km · ≈ ${mb.toFixed(0)} MB` +
+    (cells > 150000 ? ' · large grid: expect a slow run' : ''), warn: cells > 150000 };
+}
+
 const SCHEMA = {
   axi: [
     { group: 'Setup', items: [
@@ -14,8 +26,8 @@ const SCHEMA = {
         ['meso', 'Mesocyclone-scale (steady convective forcing)'],
         ['custom', 'Custom'],
       ] },
-      { id: 'grid', label: 'Grid points (radius × height)', cm1: 'nx, nz', type: 'select', reset: true,
-        options: [['64x32', '64 × 32 (fast)'], ['96x48', '96 × 48'], ['128x64', '128 × 64'], ['192x96', '192 × 96 (slow)']] },
+      { id: 'nr', label: 'Grid points in radius', cm1: 'nx', type: 'steps', values: [32, 64, 128, 256], reset: true },
+      { id: 'nz', label: 'Grid points in height', cm1: 'nz', type: 'steps', values: [16, 32, 64, 128], reset: true, info: axiGridInfo },
       { id: 'R', label: 'Domain radius', cm1: 'nx·dx', type: 'log', min: 0.5, max: 50, unit: 'km', reset: true },
       { id: 'H', label: 'Domain depth', cm1: 'nz·dz', type: 'log', min: 0.5, max: 20, unit: 'km', reset: true },
       { id: 'timax', label: 'Run length', cm1: 'timax', type: 'log', min: 1, max: 240, unit: 'min' },
@@ -77,9 +89,10 @@ const SCHEMA = {
         ['thermal3', 'Rotating warm bubble (dry thermal)'],
         ['custom', 'Custom'],
       ] },
-      { id: 'grid3', label: 'Grid points (x × y × z)', cm1: 'nx = ny, nz', type: 'select', reset: true,
-        options: [['32x24', '32 × 32 × 24 (fast)'], ['64x32', '64 × 64 × 32 (slow)'], ['64x48', '64 × 64 × 48 (slower)'], ['128x48', '128 × 128 × 48 (very slow)']] },
-      { id: 'L', label: 'Domain width (x and y, periodic)', cm1: 'nx·dx', type: 'log', min: 0.5, max: 50, unit: 'km', reset: true },
+      { id: 'nx', label: 'Grid points in x', cm1: 'nx', type: 'steps', values: [16, 32, 64, 128], reset: true },
+      { id: 'ny', label: 'Grid points in y', cm1: 'ny', type: 'steps', values: [16, 32, 64, 128], reset: true },
+      { id: 'nz', label: 'Grid points in height', cm1: 'nz', type: 'steps', values: [16, 32, 64], reset: true, info: xyzGridInfo },
+      { id: 'L', label: 'Domain width in x (periodic)', cm1: 'nx·dx', type: 'log', min: 0.5, max: 50, unit: 'km', reset: true },
       { id: 'H', label: 'Domain depth', cm1: 'nz·dz', type: 'log', min: 0.5, max: 20, unit: 'km', reset: true },
       { id: 'timax', label: 'Run length', cm1: 'timax', type: 'log', min: 1, max: 240, unit: 'min' },
     ] },
@@ -136,11 +149,11 @@ const SCHEMA = {
   ],
 };
 
-const AXI_BASE = { preset: 'tornado', grid: '96x48', R: 2, H: 2, timax: 30, adv: '5', cfl: 0.8, dtmax: 2, kdiff6: 0.04,
+const AXI_BASE = { preset: 'tornado', nr: 128, nz: 64, R: 2, H: 2, timax: 30, adv: '5', cfl: 0.8, dtmax: 2, kdiff6: 0.04,
   sgs: 'const', kconst: 15, cs: 0.18, pr: 1, bbc: 'semi', cd: 0.01, fcor: 0.006, n2: 0, irdamp: 'off', zd: 1.6, rdalpha: 0.003,
   forcing: 'on', fB: 0.5, frad: 0.4, fzc: 1.2, fdep: 1.6, vtype: 'none', vmax: 40, rmax: 0.3,
   bub_dt: 0, bub_rh: 1, bub_rv: 1, bub_zc: 1, tapfrq: 30 };
-const XYZ_BASE = { preset: 'tornado3', grid3: '32x24', L: 3, H: 2, timax: 20, adv: '5', cfl: 0.8, dtmax: 3, kdiff6: 0.04,
+const XYZ_BASE = { preset: 'tornado3', nx: 32, ny: 32, nz: 32, L: 3, H: 2, timax: 20, adv: '5', cfl: 0.8, dtmax: 3, kdiff6: 0.04,
   sgs: 'const', kconst: 15, cs: 0.18, pr: 1, bbc: 'semi', cd: 0.01, fcor: 0.006, n2: 0, usfc: 0, utop: 0, irdamp: 'off', zd: 1.6, rdalpha: 0.003,
   forcing: 'on', fB: 0.5, frad: 0.4, fzc: 1.2, fdep: 1.6, vtype: 'none', vmax: 40, rmax: 0.3,
   bub_dt: 0, bub_rh: 1, bub_rv: 1, bub_zc: 1, pert: 0.1, seed: 1, tapfrq: 30 };
@@ -156,7 +169,7 @@ const PRESETS = {
   },
   xyz: {
     tornado3: {},
-    multi3: { grid3: '64x32', fcor: 0.03, fB: 0.8, frad: 0.7, kconst: 4, pert: 1, timax: 15, tapfrq: 20 },
+    multi3: { nx: 64, ny: 64, nz: 32, fcor: 0.03, fB: 0.8, frad: 0.7, kconst: 4, pert: 1, timax: 15, tapfrq: 20 },
     translate3: { forcing: 'off', fcor: 0, vtype: 'lamb', vmax: 40, rmax: 0.3, L: 4, usfc: 8, utop: 8, cd: 0.02, timax: 10, tapfrq: 15 },
     spindown3: { forcing: 'off', fcor: 0, vtype: 'lamb', vmax: 40, rmax: 0.3, L: 4, cd: 0.02, timax: 10, tapfrq: 15 },
     thermal3: { forcing: 'off', fcor: 0.005, L: 8, H: 8, bub_dt: 4, bub_rh: 2, bub_rv: 1, bub_zc: 1.2, bbc: 'free', sgs: 'smag', kconst: 5,

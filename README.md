@@ -21,14 +21,16 @@ or an initial Rankine or Lamb–Oseen vortex.
 in x and y with a rigid ground and lid. Each Runge–Kutta stage ends with a pressure
 projection (FFT in x and y, tridiagonal in z). Same forcing options as the r–z model, plus a
 base wind U(z) that makes the vortex translate and random noise to break the symmetry.
-Grids run from 32×32×24 (real time) to 128×128×48 (slow).
+Grid points are set separately for x, y and z (powers of 2, which the FFT pressure solver
+needs); dx = dy, so a smaller ny gives a narrower domain in y. 32×32×32 runs in real time;
+the line under the sliders shows grid spacing and memory, and warns when a grid will be slow.
 
 Both models use 3-stage Runge–Kutta time stepping with an adaptive time step (as CM1 does),
 5th/3rd-order upwind advection and optional 6th-order hyperdiffusion.
 
 ### CM1-style settings
 
-Each slider shows the closest CM1 namelist name: `nx`, `nz`, `timax`, `tapfrq`, `dtl`,
+Each slider shows the closest CM1 namelist name: `nx`, `ny`, `nz`, `timax`, `tapfrq`, `dtl`,
 `hadvordrs`/`vadvordrs`, `sgsmodel`, `c_s`, `Pr`, `bbc` (free-slip / no-slip / semi-slip),
 `cnstcd`, `fcor`, `irdamp`/`zd`/`rdalpha`, `idiff`/`kdiff6`, warm-bubble `bhrad`/`bvrad`/`zc`, `iinit`.
 Presets load sensible combinations; any change after that marks the run "Custom".

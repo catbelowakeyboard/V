@@ -86,4 +86,6 @@ canvas { display: block; width: 100%; }
 .notes p, .notes ul { margin: 6px 0; }
 .notes code { font-family: var(--mono); color: var(--text-primary); }
 .notes strong { color: var(--text-primary); }
+.prm-info { font-size: 11px; color: var(--text-secondary); margin-top: 4px; line-height: 1.4; }
+.prm-info.warn { color: var(--warning); }
 body.kind-axi .xyz-only, body.kind-xyz .axi-only { display: none !important; }

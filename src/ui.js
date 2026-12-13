@@ -77,8 +77,14 @@ for (const [k, stops] of Object.entries(CMAPS)) {
 // ---------------------------------------------------------------------------
 // Parameter panel
 // ---------------------------------------------------------------------------
-function sliderToVal(it, x) { return it.type === 'log' ? it.min * Math.pow(it.max / it.min, x / 1000) : Number(x); }
-function valToSlider(it, v) { return it.type === 'log' ? Math.round(1000 * Math.log(v / it.min) / Math.log(it.max / it.min)) : v; }
+function sliderToVal(it, x) {
+  if (it.type === 'steps') return it.values[Number(x)];
+  return it.type === 'log' ? it.min * Math.pow(it.max / it.min, x / 1000) : Number(x);
+}
+function valToSlider(it, v) {
+  if (it.type === 'steps') { let b = 0; it.values.forEach((s, i) => { if (Math.abs(s - v) < Math.abs(it.values[b] - v)) b = i; }); return b; }
+  return it.type === 'log' ? Math.round(1000 * Math.log(v / it.min) / Math.log(it.max / it.min)) : v;
+}
 function roundLog(v) { const m = Math.pow(10, Math.floor(Math.log10(v)) - 1); return Math.round(v / m) * m; }
 
 function buildPanel() {
@@ -100,16 +106,19 @@ function buildPanel() {
         ctl.value = String(p[it.id]);
       } else {
         ctl = document.createElement('input'); ctl.type = 'range';
-        if (it.type === 'log') { ctl.min = 0; ctl.max = 1000; ctl.step = 1; } else { ctl.min = it.min; ctl.max = it.max; ctl.step = it.step; }
+        if (it.type === 'log') { ctl.min = 0; ctl.max = 1000; ctl.step = 1; }
+        else if (it.type === 'steps') { ctl.min = 0; ctl.max = it.values.length - 1; ctl.step = 1; }
+        else { ctl.min = it.min; ctl.max = it.max; ctl.step = it.step; }
         ctl.value = valToSlider(it, p[it.id]);
       }
       ctl.id = 'p_' + it.id; row.appendChild(ctl);
-      const showVal = () => { out.textContent = it.type === 'select' ? '' : fmtNum(p[it.id]) + (it.unit ? ' ' + it.unit : ''); };
+      if (it.info) { const inf = document.createElement('div'); inf.className = 'prm-info'; inf.dataset.info = it.id; row.appendChild(inf); }
+      const showVal = () => { out.textContent = it.type === 'select' ? '' : (it.type === 'steps' ? String(p[it.id]) : fmtNum(p[it.id])) + (it.unit ? ' ' + it.unit : ''); };
       showVal();
       ctl.addEventListener('input', () => {
         if (it.type === 'select') return;
         let v = sliderToVal(it, ctl.value); if (it.type === 'log') v = roundLog(v);
-        p[it.id] = v; showVal();
+        p[it.id] = v; showVal(); refreshInfo();
         if (!it.reset) applyLive(it.id, v);
       });
       ctl.addEventListener('change', () => {
@@ -133,7 +142,16 @@ function buildPanel() {
   panel.appendChild(note);
   refreshVisibility();
 }
+function refreshInfo() {
+  const p = state.params[state.kind];
+  for (const g of SCHEMA[state.kind]) for (const it of g.items) {
+    if (!it.info) continue;
+    const el = document.querySelector(`.prm-info[data-info="${it.id}"]`); if (!el) continue;
+    const r = it.info(p); el.textContent = r.text; el.classList.toggle('warn', !!r.warn);
+  }
+}
 function refreshVisibility() {
+  refreshInfo();
   const p = state.params[state.kind];
   for (const g of SCHEMA[state.kind]) for (const it of g.items) {
     const row = document.querySelector(`.prm[data-id="${it.id}"]`);
@@ -306,7 +324,7 @@ function sliceInfo(fr) {
   const n = o === 'xz' ? fr.ny : fr.nx;
   let idx = Math.round(pos * (n - 1));
   if ($('optFollow').checked) {
-    const c = Core.vortexCenter(fr.fields.zeta.subarray(0, fr.nx * fr.ny), fr.nx, fr.x[1] - fr.x[0]);
+    const c = Core.vortexCenter(fr.fields.zeta.subarray(0, fr.nx * fr.ny), fr.nx, fr.x[1] - fr.x[0], fr.ny);
     idx = Math.round(o === 'xz' ? c.j : c.i) % n;
   }
   return { o, idx, label: `${o === 'xz' ? 'y' : 'x'} = ${((o === 'xz' ? fr.y : fr.x)[idx] / 1000).toFixed(2)} km` };
@@ -483,11 +501,11 @@ function drawVectors(ctx, fr, axi, mirror, toPx, toPy, pw, ph, xmin, xmax, ymin,
 }
 function drawTrack(ctx, fr, toPx, toPy) {
   const tr = state.model.track.filter((p) => p[0] <= fr.t + 1e-6); if (tr.length < 2) return;
-  const L = state.model.L;
+  const Lx = state.model.Lx, Ly = state.model.Ly;
   ctx.strokeStyle = '#fbb315'; ctx.lineWidth = 2; ctx.beginPath();
   for (let q = 0; q < tr.length; q++) {
     const X = toPx(tr[q][1]), Y = toPy(tr[q][2]);
-    if (q === 0 || Math.abs(tr[q][1] - tr[q - 1][1]) > L / 2 || Math.abs(tr[q][2] - tr[q - 1][2]) > L / 2) ctx.moveTo(X, Y); else ctx.lineTo(X, Y);
+    if (q === 0 || Math.abs(tr[q][1] - tr[q - 1][1]) > Lx / 2 || Math.abs(tr[q][2] - tr[q - 1][2]) > Ly / 2) ctx.moveTo(X, Y); else ctx.lineTo(X, Y);
   }
   ctx.stroke();
   const last = tr[tr.length - 1]; ctx.fillStyle = '#fbb315'; ctx.beginPath(); ctx.arc(toPx(last[1]), toPy(last[2]), 4, 0, 2 * Math.PI); ctx.fill();
@@ -607,7 +625,7 @@ function updateProfPos() {
 // azimuthal means of a 3D frame at level k about the vortex center of that level
 function azimuthal3D(fr, k, kind) {
   const nx = fr.nx, ny = fr.ny, nh = nx * ny, F = fr.fields, dx = fr.x[1] - fr.x[0], o = k * nh;
-  const cen = Core.vortexCenter(F.zeta.subarray(o, o + nh), nx, dx), nb = Math.floor(nx / 2);
+  const cen = Core.vortexCenter(F.zeta.subarray(o, o + nh), nx, dx, ny), nb = Math.floor(Math.min(nx, ny) / 2);
   const acc = [new Float64Array(nb), new Float64Array(nb), new Float64Array(nb)], cnt = new Float64Array(nb);
   for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
     let ddx = i - cen.i, ddy = j - cen.j;
@@ -791,6 +809,10 @@ function saveCfg() {
 function loadCfg(file) {
   file.text().then((t) => {
     const j = JSON.parse(t); if (!j.model || !MODELS[j.model] || !j.params) throw new Error('not a VortexLab settings file');
+    // settings saved before the grid sliders existed
+    if (j.params.grid && !j.params.nr) { const [a, b] = String(j.params.grid).split('x').map(Number); j.params.nr = a; j.params.nz = b; }
+    if (j.params.grid3 && !j.params.nx) { const [a, b] = String(j.params.grid3).split('x').map(Number); j.params.nx = j.params.ny = a; j.params.nz = b; }
+    delete j.params.grid; delete j.params.grid3;
     state.kind = j.model; $('modelSel').value = j.model;
     state.params[j.model] = Object.assign(presetParams(j.model, j.model === 'axi' ? 'tornado' : 'tornado3'), j.params);
     setRunning(false); buildPanel(); resetModel(); renderNotes();
@@ -817,7 +839,7 @@ function renderNotes() {
     <li>Db/Dt = −N² w + diffusion, plus the optional steady buoyancy forcing that drives a “convective” updraft</li>
   </ul>
   <p>Each RK3 stage ends with a pressure projection (FFT in x and y, tridiagonal solve in z) that keeps the flow non-divergent; p′ is that pressure relative to the mean at each height. Advection is CM1-style 5th- or 3rd-order upwind, plus optional 6th-order hyperdiffusion, Rayleigh damping near the lid, and constant-K or Smagorinsky turbulence. Diffusion, drag and damping are computed once per step (as CM1 does with its “slow” tendencies). A base wind U(z) makes the vortex translate; random noise breaks the symmetry so multiple vortices can form at high swirl.</p>
-  <p>Use the <strong>Slice</strong> controls above the plot to look at horizontal (x–y) cuts at any height or vertical cuts through the vortex. The 3D grid is coarse (a browser is not a supercomputer): 32×32×24 runs in real time, 64×64×32 is several times slower. Simplifications: no moisture or microphysics, Boussinesq, periodic sides.</p>`) + `
+  <p>Use the <strong>Slice</strong> controls above the plot to look at horizontal (x–y) cuts at any height or vertical cuts through the vortex. Set the grid with the nx, ny, nz sliders (powers of 2, which the FFT pressure solver needs); dx = dy, so a smaller ny gives a narrower domain in y. A browser is not a supercomputer: 32×32×32 runs in real time, 64×64×32 is several times slower, and the line under the sliders warns when a grid will be slow. Simplifications: no moisture or microphysics, Boussinesq, periodic sides.</p>`) + `
   <h2>Opening the .nc files</h2>
   <ul>
     <li><strong>VisIt:</strong> File → Open, pick the .nc file. Add → Pseudocolor → any variable (zvort, winterp, …), then Operators → Slicing → <em>Slice</em>: set the normal to Z (horizontal cut) or X / Y (vertical cut) and the origin to the height or position you want; untick “Project to 2D” to see the slice in 3D. Draw. Time steps come from the <code>time</code> record dimension (use the time slider). Also try Contour (isosurfaces of zvort or speed), Volume, and Streamline with the vector expression <code>{u, v, w}</code> (axisymmetric file) or <code>{uinterp, vinterp, winterp}</code> (3D model file).</li>

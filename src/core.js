@@ -95,19 +95,20 @@ class FFT {
     }
   }
 }
-function fft2(re, im, N, fft, inverse, tr, ti) {
-  for (let j = 0; j < N; j++) {
-    const o = j * N;
-    for (let i = 0; i < N; i++) { tr[i] = re[o + i]; ti[i] = im[o + i]; }
-    fft.transform(tr, ti, inverse);
-    for (let i = 0; i < N; i++) { re[o + i] = tr[i]; im[o + i] = ti[i]; }
+// 2D FFT of an NY×NX array (row-major, x fastest); fx/fy are FFT objects of size NX/NY
+function fft2(re, im, NX, NY, fx, fy, inverse, tr, ti) {
+  for (let j = 0; j < NY; j++) {
+    const o = j * NX;
+    for (let i = 0; i < NX; i++) { tr[i] = re[o + i]; ti[i] = im[o + i]; }
+    fx.transform(tr, ti, inverse);
+    for (let i = 0; i < NX; i++) { re[o + i] = tr[i]; im[o + i] = ti[i]; }
   }
-  for (let i = 0; i < N; i++) {
-    for (let j = 0; j < N; j++) { tr[j] = re[j * N + i]; ti[j] = im[j * N + i]; }
-    fft.transform(tr, ti, inverse);
-    for (let j = 0; j < N; j++) { re[j * N + i] = tr[j]; im[j * N + i] = ti[j]; }
+  for (let i = 0; i < NX; i++) {
+    for (let j = 0; j < NY; j++) { tr[j] = re[j * NX + i]; ti[j] = im[j * NX + i]; }
+    fy.transform(tr, ti, inverse);
+    for (let j = 0; j < NY; j++) { re[j * NX + i] = tr[j]; im[j * NX + i] = ti[j]; }
   }
-  if (inverse) { const s = 1 / (N * N); for (let k = 0; k < N * N; k++) { re[k] *= s; im[k] *= s; } }
+  if (inverse) { const s = 1 / (NX * NY); for (let k = 0; k < NX * NY; k++) { re[k] *= s; im[k] *= s; } }
 }
 
 // ===========================================================================
@@ -121,7 +122,7 @@ class AxiModel {
 
   init() {
     const p = this.p;
-    const [NR, NZ] = String(p.grid).split('x').map(Number);
+    const [NR, NZ] = p.nr ? [Number(p.nr), Number(p.nz)] : String(p.grid).split('x').map(Number); // grid = "NRxNZ" in older settings files
     this.NR = NR; this.NZ = NZ; this.nI = NR + 1; this.nJ = NZ + 1;
     const n = this.n = this.nI * this.nJ;
     this.R = p.R * 1000; this.H = p.H * 1000;
@@ -496,16 +497,23 @@ function zDeriv(q, idx, s, k, kmax, c, order) {
 
 // Vortex center on a periodic grid: circular (wrap-aware) mean position of the
 // points with vorticity above 30% of the maximum, weighted by vorticity.
-function vortexCenter(z, N, dx) {
-  let mx = -Infinity; for (let k = 0; k < N * N; k++) if (z[k] > mx) mx = z[k];
-  const thr = 0.3 * mx, w = 2 * Math.PI / N;
+function vortexCenter(z, nx, dx, ny) {
+  ny = ny || nx;
+  let mx = -Infinity; for (let k = 0; k < nx * ny; k++) if (z[k] > mx) mx = z[k];
+  const thr = 0.3 * mx, wx = 2 * Math.PI / nx, wy = 2 * Math.PI / ny;
   let sxs = 0, sxc = 0, sys = 0, syc = 0;
-  for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) {
-    const q = z[j * N + i]; if (q <= thr) continue;
-    sxs += q * Math.sin(w * i); sxc += q * Math.cos(w * i); sys += q * Math.sin(w * j); syc += q * Math.cos(w * j);
+  for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
+    const q = z[j * nx + i]; if (q <= thr) continue;
+    sxs += q * Math.sin(wx * i); sxc += q * Math.cos(wx * i); sys += q * Math.sin(wy * j); syc += q * Math.cos(wy * j);
   }
-  const ci = ((Math.atan2(sxs, sxc) / w) + N) % N, cj = ((Math.atan2(sys, syc) / w) + N) % N;
+  const ci = ((Math.atan2(sxs, sxc) / wx) + nx) % nx, cj = ((Math.atan2(sys, syc) / wy) + ny) % ny;
   return { x: (ci + 0.5) * dx, y: (cj + 0.5) * dx, i: ci, j: cj };
+}
+
+// grid size from the parameters (nx, ny, nz; older settings files used grid3 = "NxNZ")
+function grid3dims(p) {
+  if (p.nx) return [Number(p.nx), Number(p.ny || p.nx), Number(p.nz)];
+  const [n, nz] = String(p.grid3 || '32x32').split('x').map(Number); return [n, n, nz];
 }
 
 class Model3D {
@@ -513,10 +521,13 @@ class Model3D {
 
   init() {
     const p = this.p;
-    const [N, NZ] = String(p.grid3).split('x').map(Number);
-    this.N = N; this.NZ = NZ;
-    this.L = p.L * 1000; this.H = p.H * 1000; this.dx = this.L / N; this.dz = this.H / NZ;
-    const nh = this.nh = N * N, n = this.n = nh * NZ, nw = this.nw = nh * (NZ + 1);
+    const [NX, NY, NZ] = grid3dims(p);
+    for (const n of [NX, NY]) if (!(n >= 8 && (n & (n - 1)) === 0)) throw new Error('nx and ny must be powers of 2 (8, 16, 32, 64, 128 …)');
+    this.NX = NX; this.NY = NY; this.NZ = NZ;
+    // dx = dy: the domain width slider sets x; the y width follows from ny/nx
+    this.Lx = p.L * 1000; this.dx = this.Lx / NX; this.Ly = NY * this.dx; this.L = this.Lx;
+    this.H = p.H * 1000; this.dz = this.H / NZ;
+    const nh = this.nh = NX * NY, n = this.n = nh * NZ, nw = this.nw = nh * (NZ + 1);
     const A = (m) => new Float64Array(m);
     this.u = A(n); this.v = A(n); this.w = A(nw); this.b = A(n); this.tr = A(n);
     this.u1 = A(n); this.v1 = A(n); this.w1 = A(nw); this.b1 = A(n); this.tr1 = A(n);
@@ -529,12 +540,14 @@ class Model3D {
     this.zc = A(NZ); this.zw = A(NZ + 1);
     for (let k = 0; k < NZ; k++) this.zc[k] = (k + 0.5) * this.dz;
     for (let k = 0; k <= NZ; k++) this.zw[k] = k * this.dz;
-    this.fft = new FFT(N); this.tre = A(N); this.tim = A(N);
+    this.fftx = new FFT(NX); this.ffty = NY === NX ? this.fftx : new FFT(NY);
+    this.tre = A(Math.max(NX, NY)); this.tim = A(Math.max(NX, NY));
     this.lamH = A(nh);
-    for (let ky = 0; ky < N; ky++) for (let kx = 0; kx < N; kx++)
-      this.lamH[ky * N + kx] = -4 / (this.dx * this.dx) * (Math.pow(Math.sin(Math.PI * kx / N), 2) + Math.pow(Math.sin(Math.PI * ky / N), 2));
-    this.Wr = [];
-    for (let o = -3; o <= 3; o++) { const a = new Int32Array(N); for (let i = 0; i < N; i++) a[i] = (i + o + N) % N; this.Wr.push(a); }
+    for (let ky = 0; ky < NY; ky++) for (let kx = 0; kx < NX; kx++)
+      this.lamH[ky * NX + kx] = -4 / (this.dx * this.dx) * (Math.pow(Math.sin(Math.PI * kx / NX), 2) + Math.pow(Math.sin(Math.PI * ky / NY), 2));
+    // periodic neighbor index tables for offsets -3..3 (Wr: x, Wy: y)
+    const wrap = (n) => { const out = []; for (let o = -3; o <= 3; o++) { const a = new Int32Array(n); for (let i = 0; i < n; i++) a[i] = (i + o + n) % n; out.push(a); } return out; };
+    this.Wr = wrap(NX); this.Wy = wrap(NY);
     this.cpz = A(NZ); this.dpr = A(NZ); this.dpi = A(NZ);
     this.buildBase(); this.buildForcing(); this.buildRD();
     this.initialConditions();
@@ -558,15 +571,15 @@ class Model3D {
   }
 
   buildForcing() {
-    const p = this.p, N = this.N, nh = this.nh, bf = this.bf; bf.fill(0);
+    const p = this.p, NX = this.NX, NY = this.NY, nh = this.nh, bf = this.bf; bf.fill(0);
     if (p.forcing !== 'on') return;
-    const rf = p.frad * 1000, z1 = (p.fzc - p.fdep / 2) * 1000, z2 = (p.fzc + p.fdep / 2) * 1000, xc = this.L / 2;
+    const rf = p.frad * 1000, z1 = (p.fzc - p.fdep / 2) * 1000, z2 = (p.fzc + p.fdep / 2) * 1000, xc = this.Lx / 2, yc = this.Ly / 2;
     for (let k = 0; k <= this.NZ; k++) {
       const z = this.zw[k]; if (z <= z1 || z >= z2) continue;
       const fz = Math.pow(Math.sin(Math.PI * (z - z1) / (z2 - z1)), 2);
-      for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) {
-        const x = (i + 0.5) * this.dx - xc, y = (j + 0.5) * this.dx - xc;
-        bf[k * nh + j * N + i] = p.fB * fz * Math.exp(-(x * x + y * y) / (rf * rf));
+      for (let j = 0; j < NY; j++) for (let i = 0; i < NX; i++) {
+        const x = (i + 0.5) * this.dx - xc, y = (j + 0.5) * this.dx - yc;
+        bf[k * nh + j * NX + i] = p.fB * fz * Math.exp(-(x * x + y * y) / (rf * rf));
       }
     }
   }
@@ -582,7 +595,7 @@ class Model3D {
   }
 
   initialConditions() {
-    const p = this.p, N = this.N, NZ = this.NZ, nh = this.nh, dx = this.dx, L = this.L, xc = L / 2;
+    const p = this.p, NX = this.NX, NY = this.NY, NZ = this.NZ, nh = this.nh, dx = this.dx, L = Math.min(this.Lx, this.Ly), xc = this.Lx / 2, yc = this.Ly / 2;
     const rnd = mulberry32(Math.round(p.seed) || 1);
     const Rm = p.rmax * 1000, Vm = p.vmax;
     const vt = (r) => {
@@ -595,11 +608,11 @@ class Model3D {
     const zt = Math.min(500, 0.15 * this.H);
     for (let k = 0; k < NZ; k++) {
       const z = this.zc[k];
-      for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) {
-        const idx = k * nh + j * N + i;
-        { const x = i * dx - xc, y = (j + 0.5) * dx - xc; this.u[idx] = this.Ub[k] - swirl(x, y) * y; }
-        { const x = (i + 0.5) * dx - xc, y = j * dx - xc; this.v[idx] = swirl(x, y) * x; }
-        const x = (i + 0.5) * dx - xc, y = (j + 0.5) * dx - xc;
+      for (let j = 0; j < NY; j++) for (let i = 0; i < NX; i++) {
+        const idx = k * nh + j * NX + i;
+        { const x = i * dx - xc, y = (j + 0.5) * dx - yc; this.u[idx] = this.Ub[k] - swirl(x, y) * y; }
+        { const x = (i + 0.5) * dx - xc, y = j * dx - yc; this.v[idx] = swirl(x, y) * x; }
+        const x = (i + 0.5) * dx - xc, y = (j + 0.5) * dx - yc;
         let b = 0;
         if (p.bub_dt > 0) {
           const d = Math.sqrt((x * x + y * y) / Math.pow(p.bub_rh * 1000, 2) + Math.pow((z - p.bub_zc * 1000) / (p.bub_rv * 1000), 2));
@@ -614,18 +627,18 @@ class Model3D {
 
   // Make (u,v,w) non-divergent: solve ∇²φ = ∇·u / cdt, then u -= cdt ∇φ
   project(u, v, w, cdt) {
-    const N = this.N, NZ = this.NZ, nh = this.nh, dx = this.dx, dz = this.dz, Wr = this.Wr;
+    const NX = this.NX, NY = this.NY, NZ = this.NZ, nh = this.nh, dx = this.dx, dz = this.dz;
     const re = this.re, im = this.im, phi = this.phi;
-    const ip1 = Wr[4], im1 = Wr[2];
-    for (let k = 0; k < NZ; k++) for (let j = 0; j < N; j++) {
-      const r = k * nh + j * N, rp = k * nh + ip1[j] * N;
-      for (let i = 0; i < N; i++) {
+    const ip1 = this.Wr[4], im1 = this.Wr[2], jp1 = this.Wy[4], jm1 = this.Wy[2];
+    for (let k = 0; k < NZ; k++) for (let j = 0; j < NY; j++) {
+      const r = k * nh + j * NX, rp = k * nh + jp1[j] * NX;
+      for (let i = 0; i < NX; i++) {
         const idx = r + i;
         re[idx] = ((u[r + ip1[i]] - u[idx]) / dx + (v[rp + i] - v[idx]) / dx + (w[idx + nh] - w[idx]) / dz) / cdt;
         im[idx] = 0;
       }
     }
-    for (let k = 0; k < NZ; k++) fft2(re.subarray(k * nh, (k + 1) * nh), im.subarray(k * nh, (k + 1) * nh), N, this.fft, false, this.tre, this.tim);
+    for (let k = 0; k < NZ; k++) fft2(re.subarray(k * nh, (k + 1) * nh), im.subarray(k * nh, (k + 1) * nh), NX, NY, this.fftx, this.ffty, false, this.tre, this.tim);
     const a = 1 / (dz * dz), cp = this.cpz, dr = this.dpr, di = this.dpi;
     for (let m = 0; m < nh; m++) {
       if (m === 0) { for (let k = 0; k < NZ; k++) { re[k * nh] = 0; im[k * nh] = 0; } continue; }
@@ -642,11 +655,11 @@ class Model3D {
         im[k * nh + m] = di[k] - cp[k] * im[(k + 1) * nh + m];
       }
     }
-    for (let k = 0; k < NZ; k++) fft2(re.subarray(k * nh, (k + 1) * nh), im.subarray(k * nh, (k + 1) * nh), N, this.fft, true, this.tre, this.tim);
+    for (let k = 0; k < NZ; k++) fft2(re.subarray(k * nh, (k + 1) * nh), im.subarray(k * nh, (k + 1) * nh), NX, NY, this.fftx, this.ffty, true, this.tre, this.tim);
     phi.set(re);
-    for (let k = 0; k < NZ; k++) for (let j = 0; j < N; j++) {
-      const r = k * nh + j * N, rm = k * nh + im1[j] * N;
-      for (let i = 0; i < N; i++) {
+    for (let k = 0; k < NZ; k++) for (let j = 0; j < NY; j++) {
+      const r = k * nh + j * NX, rm = k * nh + jm1[j] * NX;
+      for (let i = 0; i < NX; i++) {
         const idx = r + i;
         u[idx] -= cdt * (phi[idx] - phi[r + im1[i]]) / dx;
         v[idx] -= cdt * (phi[idx] - phi[rm + i]) / dx;
@@ -660,11 +673,11 @@ class Model3D {
   }
 
   centers(u, v, w) {
-    const N = this.N, NZ = this.NZ, nh = this.nh, ip1 = this.Wr[4], uc = this.uc, vc = this.vc, wc = this.wc;
+    const NX = this.NX, NY = this.NY, NZ = this.NZ, nh = this.nh, ip1 = this.Wr[4], jp1 = this.Wy[4], uc = this.uc, vc = this.vc, wc = this.wc;
     let mu = 0, mw = 0;
-    for (let k = 0; k < NZ; k++) for (let j = 0; j < N; j++) {
-      const r = k * nh + j * N, rp = k * nh + ip1[j] * N;
-      for (let i = 0; i < N; i++) {
+    for (let k = 0; k < NZ; k++) for (let j = 0; j < NY; j++) {
+      const r = k * nh + j * NX, rp = k * nh + jp1[j] * NX;
+      for (let i = 0; i < NX; i++) {
         const idx = r + i;
         uc[idx] = 0.5 * (u[idx] + u[r + ip1[i]]); vc[idx] = 0.5 * (v[idx] + v[rp + i]); wc[idx] = 0.5 * (w[idx] + w[idx + nh]);
         const a = Math.max(Math.abs(u[idx]), Math.abs(v[idx])); if (a > mu) mu = a;
@@ -677,16 +690,16 @@ class Model3D {
   computeK(b) {
     const p = this.p, K = this.K, kc = p.kconst;
     if (p.sgs !== 'smag') { K.fill(kc); this.maxK = kc; return; }
-    const N = this.N, NZ = this.NZ, nh = this.nh, dx = this.dx, dz = this.dz, Wr = this.Wr;
-    const uc = this.uc, vc = this.vc, wc = this.wc, ip1 = Wr[4], im1 = Wr[2];
+    const NX = this.NX, NY = this.NY, NZ = this.NZ, nh = this.nh, dx = this.dx, dz = this.dz;
+    const uc = this.uc, vc = this.vc, wc = this.wc, ip1 = this.Wr[4], im1 = this.Wr[2], jp1 = this.Wy[4], jm1 = this.Wy[2];
     const L2 = Math.pow(p.cs * Math.cbrt(dx * dx * dz), 2), Pr = p.pr, n2 = p.n2;
     const Kcap = 0.15 * Math.min(dx * dx, dz * dz) / 0.02;
     let mk = 0;
     for (let k = 0; k < NZ; k++) {
       const ku = k < NZ - 1 ? nh : 0, kd = k > 0 ? nh : 0, dzz = (ku + kd) / nh * dz || dz;
-      for (let j = 0; j < N; j++) {
-        const r = k * nh + j * N, rp = k * nh + ip1[j] * N, rm = k * nh + im1[j] * N;
-        for (let i = 0; i < N; i++) {
+      for (let j = 0; j < NY; j++) {
+        const r = k * nh + j * NX, rp = k * nh + jp1[j] * NX, rm = k * nh + jm1[j] * NX;
+        for (let i = 0; i < NX; i++) {
           const idx = r + i, e = r + ip1[i], wv = r + im1[i], nn = rp + i, s = rm + i;
           const ux = (uc[e] - uc[wv]) / (2 * dx), uy = (uc[nn] - uc[s]) / (2 * dx), uz = (uc[idx + ku] - uc[idx - kd]) / dzz;
           const vx = (vc[e] - vc[wv]) / (2 * dx), vy = (vc[nn] - vc[s]) / (2 * dx), vz = (vc[idx + ku] - vc[idx - kd]) / dzz;
@@ -702,7 +715,7 @@ class Model3D {
   }
 
   tend(u, v, w, b, tr, dt, slow) {
-    const p = this.p, N = this.N, NZ = this.NZ, nh = this.nh, dx = this.dx, dz = this.dz, Wr = this.Wr;
+    const p = this.p, NX = this.NX, NY = this.NY, NZ = this.NZ, nh = this.nh, dx = this.dx, dz = this.dz, Wr = this.Wr;
     this.centers(u, v, w); if (slow) this.computeK(b);
     const su = this.su, sv = this.sv, sw = this.sw, sb = this.sb, st = this.st;
     const uc = this.uc, vc = this.vc, wc = this.wc, K = this.K, bf = this.bf, Ub = this.Ub, rdc = this.rdc, rdw = this.rdw;
@@ -710,23 +723,25 @@ class Model3D {
     const ord = Number(p.adv), f = p.fcor, N2 = p.n2, iPr = 1 / p.pr, cd = p.cd;
     const k6 = dt > 0 ? (p.kdiff6 || 0) / dt : 0, semi = p.bbc === 'semi', gs = p.bbc === 'noslip' ? -1 : 1;
     const idx2 = 1 / (dx * dx), idz2 = 1 / (dz * dz), idx1 = 1 / dx, idz1 = 1 / dz;
-    const [m3, m2, m1, , p1, p2, p3] = Wr;
+    const [m3, m2, m1, , p1, p2, p3] = Wr;            // x neighbors
+    const [jm3, jm2, jm1, , jp1, jp2, jp3] = this.Wy; // y neighbors (row offsets below are j*NX)
+    const N = NX;
     // derivative helpers (undivided)
     const dX = (q, r, i, c) => upwindP(q[r + m3[i]], q[r + m2[i]], q[r + m1[i]], q[r + i], q[r + p1[i]], q[r + p2[i]], q[r + p3[i]], c, ord);
-    const dY = (q, pl, j, i, c) => upwindP(q[pl + m3[j] * N + i], q[pl + m2[j] * N + i], q[pl + m1[j] * N + i], q[pl + j * N + i], q[pl + p1[j] * N + i], q[pl + p2[j] * N + i], q[pl + p3[j] * N + i], c, ord);
+    const dY = (q, pl, j, i, c) => upwindP(q[pl + jm3[j] * N + i], q[pl + jm2[j] * N + i], q[pl + jm1[j] * N + i], q[pl + j * N + i], q[pl + jp1[j] * N + i], q[pl + jp2[j] * N + i], q[pl + jp3[j] * N + i], c, ord);
     const h6 = (q, r, pl, j, i) => {
       const o = r + i, c0 = q[o];
       const x6 = q[r + p3[i]] + q[r + m3[i]] - 6 * (q[r + p2[i]] + q[r + m2[i]]) + 15 * (q[r + p1[i]] + q[r + m1[i]]) - 20 * c0;
-      const y6 = q[pl + p3[j] * N + i] + q[pl + m3[j] * N + i] - 6 * (q[pl + p2[j] * N + i] + q[pl + m2[j] * N + i]) + 15 * (q[pl + p1[j] * N + i] + q[pl + m1[j] * N + i]) - 20 * c0;
+      const y6 = q[pl + jp3[j] * N + i] + q[pl + jm3[j] * N + i] - 6 * (q[pl + jp2[j] * N + i] + q[pl + jm2[j] * N + i]) + 15 * (q[pl + jp1[j] * N + i] + q[pl + jm1[j] * N + i]) - 20 * c0;
       return (x6 + y6) / 64;
     };
-    const lapH = (q, r, pl, j, i) => (q[r + p1[i]] + q[r + m1[i]] + q[pl + p1[j] * N + i] + q[pl + m1[j] * N + i] - 4 * q[r + i]) * idx2;
+    const lapH = (q, r, pl, j, i) => (q[r + p1[i]] + q[r + m1[i]] + q[pl + jp1[j] * N + i] + q[pl + jm1[j] * N + i] - 4 * q[r + i]) * idx2;
     // ---- u (west face of cell i) and v (south face of cell j) ----
     for (let k = 0; k < NZ; k++) {
       const pl = k * nh, Ubk = Ub[k], rdk = rdc[k];
-      for (let j = 0; j < N; j++) {
-        const r = pl + j * N, rp = pl + p1[j] * N, rm = pl + m1[j] * N;
-        for (let i = 0; i < N; i++) {
+      for (let j = 0; j < NY; j++) {
+        const r = pl + j * N, rp = pl + jp1[j] * N, rm = pl + jm1[j] * N;
+        for (let i = 0; i < NX; i++) {
           const idx = r + i, iw = m1[i], ie = p1[i];
           // --- u ---
           const uu = u[idx];
@@ -778,9 +793,9 @@ class Model3D {
     for (let q = 0; q < nh; q++) { tw[q] = 0; tw[NZ * nh + q] = 0; }
     for (let k = 1; k < NZ; k++) {
       const pl = k * nh, pd = pl - nh, rdk = rdw[k];
-      for (let j = 0; j < N; j++) {
-        const r = pl + j * N, rd = pd + j * N, rpu = pl + p1[j] * N, rpd = pd + p1[j] * N;
-        for (let i = 0; i < N; i++) {
+      for (let j = 0; j < NY; j++) {
+        const r = pl + j * N, rd = pd + j * N, rpu = pl + jp1[j] * N, rpd = pd + jp1[j] * N;
+        for (let i = 0; i < NX; i++) {
           const idx = r + i, ie = p1[i], ww = w[idx];
           const uw = 0.25 * (u[rd + i] + u[rd + ie] + u[idx] + u[r + ie]);
           const vw = 0.25 * (v[rd + i] + v[rpd + i] + v[idx] + v[rpu + i]);
@@ -822,21 +837,22 @@ class Model3D {
 
   // vertical vorticity at cell centers (average of the four corner values)
   vorticity(out) {
-    const N = this.N, NZ = this.NZ, nh = this.nh, dx = this.dx, u = this.u, v = this.v, m1 = this.Wr[2], p1 = this.Wr[4];
+    const N = this.NX, NY = this.NY, NZ = this.NZ, nh = this.nh, dx = this.dx, u = this.u, v = this.v;
+    const m1 = this.Wr[2], p1 = this.Wr[4], jm1 = this.Wy[2], jp1 = this.Wy[4];
     const cz = new Float64Array(nh);
     for (let k = 0; k < NZ; k++) {
       const pl = k * nh;
-      for (let j = 0; j < N; j++) for (let i = 0; i < N; i++)
-        cz[j * N + i] = (v[pl + j * N + i] - v[pl + j * N + m1[i]] - u[pl + j * N + i] + u[pl + m1[j] * N + i]) / dx;
-      for (let j = 0; j < N; j++) for (let i = 0; i < N; i++)
-        out[pl + j * N + i] = 0.25 * (cz[j * N + i] + cz[j * N + p1[i]] + cz[p1[j] * N + i] + cz[p1[j] * N + p1[i]]);
+      for (let j = 0; j < NY; j++) for (let i = 0; i < N; i++)
+        cz[j * N + i] = (v[pl + j * N + i] - v[pl + j * N + m1[i]] - u[pl + j * N + i] + u[pl + jm1[j] * N + i]) / dx;
+      for (let j = 0; j < NY; j++) for (let i = 0; i < N; i++)
+        out[pl + j * N + i] = 0.25 * (cz[j * N + i] + cz[j * N + p1[i]] + cz[jp1[j] * N + i] + cz[jp1[j] * N + p1[i]]);
     }
     return out;
   }
 
   makeFrame() {
     this.centers(this.u, this.v, this.w);
-    const n = this.n, nh = this.nh, NZ = this.NZ, N = this.N;
+    const n = this.n, nh = this.nh, NZ = this.NZ, NX = this.NX, NY = this.NY;
     const F = () => new Float32Array(n);
     const fr = { u: F(), v: F(), w: F(), spd: F(), zeta: F(), p: F(), th: F(), tr: F(), K: F() };
     const zeta = this.vorticity(new Float64Array(n));
@@ -849,10 +865,11 @@ class Model3D {
     }
     // pressure relative to the horizontal mean at each level
     for (let k = 0; k < NZ; k++) { let m = 0; for (let q = 0; q < nh; q++) m += fr.p[k * nh + q]; m /= nh; for (let q = 0; q < nh; q++) fr.p[k * nh + q] -= m; }
-    const x = new Float32Array(N), z = new Float32Array(NZ);
-    for (let i = 0; i < N; i++) x[i] = (i + 0.5) * this.dx;
+    const x = new Float32Array(NX), y = new Float32Array(NY), z = new Float32Array(NZ);
+    for (let i = 0; i < NX; i++) x[i] = (i + 0.5) * this.dx;
+    for (let j = 0; j < NY; j++) y[j] = (j + 0.5) * this.dx;
     for (let k = 0; k < NZ; k++) z[k] = this.zc[k];
-    return { kind: 'xyz', t: this.t, nx: N, ny: N, nz: NZ, x, y: x.slice(), z, fields: fr };
+    return { kind: 'xyz', t: this.t, nx: NX, ny: NY, nz: NZ, x, y, z, fields: fr };
   }
 
   diagnostics() {
@@ -864,7 +881,7 @@ class Model3D {
       if (q < nh) { if (s > sfc) sfc = s; if (z > zs) zs = z; }
       ke += 0.5 * (s * s + w * w);
     }
-    const c = vortexCenter(F.zeta.subarray(0, nh), this.N, this.dx);
+    const c = vortexCenter(F.zeta.subarray(0, nh), this.NX, this.dx, this.NY);
     if (zs > 0.01) this.track.push([this.t, c.x, c.y]);   // only once there is a vortex to follow
     return { t: this.t, sfcmax: sfc, smax, zvsfc: zs, zvmax: zv, pmin, wmax, wmin, ke: ke / this.n, cx: c.x / 1000, cy: c.y / 1000 };
   }
