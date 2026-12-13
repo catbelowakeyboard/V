@@ -1,0 +1,114 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VortexLab – simplified CM1-style vortex model</title>
+<style>
+/*__STYLE__*/
+</style>
+</head>
+<body>
+<header class="top">
+  <div class="brand"><strong>VortexLab</strong><span>simplified CM1-style vortex model</span></div>
+  <label class="modelpick">Model
+    <select id="modelSel">
+      <option value="axi">Axisymmetric (radius–height)</option>
+      <option value="plane">2D horizontal (x–y, top-down)</option>
+    </select>
+  </label>
+  <div class="runctl">
+    <button id="runBtn" class="primary" title="Run / pause (space)">Run</button>
+    <button id="stepBtn" title="Advance one time step">Step</button>
+    <button id="resetBtn" title="Restart from the initial condition">Reset</button>
+  </div>
+  <div id="status" class="status" aria-live="polite"></div>
+</header>
+
+<div class="layout">
+  <aside id="panel" aria-label="Model parameters"></aside>
+
+  <main>
+    <div id="msg" class="msg" hidden></div>
+    <div id="resWarn" class="msg warn" hidden></div>
+
+    <section class="card viewer">
+      <div class="toolbar">
+        <label>Field <select id="fieldSel"></select></label>
+        <label>Colors <select id="cmapSel">
+          <option value="auto">Auto</option>
+          <option value="div">Blue–red (dark center)</option>
+          <option value="divw">Blue–red (light center)</option>
+          <option value="seq">Blue (sequential)</option>
+          <option value="viridis">Viridis</option>
+          <option value="magma">Magma</option>
+          <option value="turbo">Turbo</option>
+          <option value="gray">Grayscale</option>
+        </select></label>
+        <label class="chk"><input type="checkbox" id="optContour" checked> Streamlines (ψ)</label>
+        <label class="chk"><input type="checkbox" id="optVectors"> Wind vectors</label>
+        <label class="chk axi-only"><input type="checkbox" id="optMirror" checked> Mirror about axis</label>
+        <label class="chk plane-only"><input type="checkbox" id="optTrack" checked> Vortex track</label>
+        <label class="chk"><input type="checkbox" id="optLock"> Lock color range</label>
+      </div>
+      <div class="canvaswrap"><canvas id="fieldCanvas"></canvas></div>
+      <div class="scrub">
+        <button id="liveBtn" class="small on" title="Follow the running model">Live</button>
+        <input type="range" id="frameSlider" min="0" max="0" value="0" aria-label="Saved output frame">
+        <span id="frameLabel" class="muted"></span>
+      </div>
+      <div id="readout" class="readout">Hover over the plot to read values.</div>
+    </section>
+
+    <div class="row2">
+      <section class="card">
+        <div class="toolbar"><label>Time series <select id="tsSel"></select></label></div>
+        <div class="chartwrap"><canvas id="tsCanvas"></canvas><div class="tip" id="tsTip"></div></div>
+      </section>
+      <section class="card">
+        <div class="toolbar">
+          <label>Profile <select id="profSel"></select></label>
+          <label id="profPosWrap"><span id="profPosLabel">at height</span> <input type="range" id="profPos" min="0" max="1000" value="50"> <output id="profPosOut"></output></label>
+        </div>
+        <div class="chartwrap"><canvas id="profCanvas"></canvas><div class="tip" id="profTip"></div></div>
+      </section>
+    </div>
+
+    <section class="card export">
+      <h2>Output files</h2>
+      <p id="storeInfo" class="muted"></p>
+      <div class="exp-vars"><span class="muted">Variables to write:</span> <span id="varChecks"></span></div>
+      <div class="exp-row">
+        <button id="ncBtn" class="primary">Download NetCDF (.nc)</button>
+        <span class="muted">Every saved frame, time as the record dimension. Opens in VisIt, ParaView, Panoply, ncview, or Python (xarray).</span>
+      </div>
+      <div class="exp-row axi-only">
+        <button id="nc3Btn">Download 3D NetCDF (.nc)</button>
+        <label>Grid <select id="nc3Grid"><option value="48">48 × 48</option><option value="64" selected>64 × 64</option><option value="96">96 × 96</option></select></label>
+        <label>Frames <select id="nc3Frames"><option value="shown">Frame shown</option><option value="all">All saved</option><option value="every4">Every 4th saved</option></select></label>
+        <span id="nc3Size" class="muted"></span>
+      </div>
+      <p class="muted axi-only small">The 3D file sweeps the r–z solution around the axis onto an x–y–z grid with Cartesian winds (u, v, w), for volume rendering and 3D streamlines in VisIt or ParaView.</p>
+      <div class="exp-row">
+        <button id="csvBtn">Time series (.csv)</button>
+        <button id="pngBtn">Field image (.png)</button>
+        <button id="saveCfgBtn">Save settings (.json)</button>
+        <label class="filebtn">Load settings<input type="file" id="loadCfg" accept=".json,application/json"></label>
+      </div>
+    </section>
+
+    <section class="card notes" id="notes"></section>
+  </main>
+</div>
+
+<script>
+/*__CORE__*/
+</script>
+<script>
+/*__PARAMS__*/
+</script>
+<script>
+/*__UI__*/
+</script>
+</body>
+</html>
