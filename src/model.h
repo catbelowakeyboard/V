@@ -487,6 +487,22 @@ struct Model3D {
     if (!(maxU < 1e6 && maxW < 1e6)) blown = true;
   }
 
+  // Cell-centered vertical vorticity (1/s) of the current state, in v2 (u2 is scratch). Both are RK
+  // buffers, free between steps, so the result is valid until the next step.
+  const real* centerVorticity() {
+    const int NX_ = NX, pX = NX, pY = NY; const long nh_ = nh;
+    const real idx1 = (real)(1 / dx); const real *U = u, *V = v; real* CZ = u2; real* ZC = v2;
+    pfor3(NX, NY, NZ, LAMBDA(int i, int j, int k, long idx) {   // at the cell corners
+      const long r = k * nh_ + (long)j * NX_, rm = k * nh_ + (long)(wrp(j - 1, pY)) * NX_;
+      CZ[idx] = (V[idx] - V[r + (wrp(i - 1, pX))] - U[idx] + U[rm + i]) * idx1;
+    });
+    pfor3(NX, NY, NZ, LAMBDA(int i, int j, int k, long idx) {   // averaged to the centers
+      const long r = k * nh_ + (long)j * NX_, rp = k * nh_ + (long)(wrp(j + 1, pY)) * NX_; const int ip = wrp(i + 1, pX);
+      ZC[idx] = R(0.25) * (CZ[idx] + CZ[r + ip] + CZ[rp + i] + CZ[rp + ip]);
+    });
+    return v2;
+  }
+
   // Cell-centered output fields in fbuf (device), in the order of outVars():
   // zvort, winterp, wspd, uinterp, vinterp, prspert, thpert, fog, kmh
   void makeFrame() {

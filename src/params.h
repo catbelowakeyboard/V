@@ -36,7 +36,8 @@ struct Params {
   double fog_mode = 1, fog_patches = 8, fog_patch_size = 0.2, fog_patch_life = 180;
   double fog_depth = 0.03, fog_time = 60, fog_top = 1.2;
   // output
-  double tapfrq = 30, movie = 1, movie_frq = 2;
+  double tapfrq = 30, movie = 1, movie_frq = 2, movie_zeta = 1;
+  std::string movies = "all";   // which movies to make (movieList(); "all" = every one)
   std::string output_vars = "fog zvort winterp wspd";   // "all" writes every field (more than twice the size)
 };
 
@@ -88,8 +89,8 @@ inline const std::vector<ParamDef>& paramDefs() {
       { { "off", "Off" }, { "on", "On" } } },
     { "fB", "Updraft forcing (Fiedler-type)", "Peak buoyancy", "", "m/s2", P_REAL, &Params::fB, 0, 10, {} },
     { "frad", "Updraft forcing (Fiedler-type)", "Forcing radius", "", "km", P_REAL, &Params::frad, 0.001, 100, {} },
-    { "fzc", "Updraft forcing (Fiedler-type)", "Forcing center height", "", "km", P_REAL, &Params::fzc, 0, 50, {} },
-    { "fdep", "Updraft forcing (Fiedler-type)", "Forcing depth", "", "km", P_REAL, &Params::fdep, 0.001, 50, {} },
+    { "fzc", "Updraft forcing (Fiedler-type)", "Height of the forcing's middle (it spans fzc - fdep/2 to fzc + fdep/2)", "", "km", P_REAL, &Params::fzc, 0, 50, {} },
+    { "fdep", "Updraft forcing (Fiedler-type)", "How deep the forcing is (bottom to top)", "", "km", P_REAL, &Params::fdep, 0.001, 50, {} },
 
     { "vtype", "Initial vortex", "Vortex profile", "iinit", "", P_CHOICE, &Params::vtype, 0, 2,
       { { "none", "None" }, { "rankine", "Rankine" }, { "lamb", "Lamb-Oseen" } } },
@@ -113,9 +114,10 @@ inline const std::vector<ParamDef>& paramDefs() {
     { "fog_top", "Ground fog", "Lifted fog evaporates above this height (0 = never)", "", "km", P_REAL, &Params::fog_top, 0, 50, {} },
 
     { "tapfrq", "Output", "Output interval (saved 3D frames)", "tapfrq", "s", P_REAL, &Params::tapfrq, 0.001, 1e7, {} },
-    { "movie", "Output", "Make an .mp4 of the fog as the run goes (needs ffmpeg)", "", "", P_CHOICE, &Params::movie, 0, 1,
+    { "movie", "Output", "Make .mp4 movies as the run goes (needs ffmpeg); which ones: movies", "", "", P_CHOICE, &Params::movie, 0, 1,
       { { "off", "Off" }, { "on", "On" } } },
-    { "movie_frq", "Output", "Movie frame interval (the movie plays 60 frames per second)", "", "s", P_REAL, &Params::movie_frq, 0.01, 1e7, {} },
+    { "movie_frq", "Output", "Movie frame interval (the movies play 60 frames per second)", "", "s", P_REAL, &Params::movie_frq, 0.01, 1e7, {} },
+    { "movie_zeta", "Output", "Vorticity movies: full red / blue at this vorticity", "", "1/s", P_REAL, &Params::movie_zeta, 0.001, 100, {} },
   };
   return d;
 }
@@ -221,6 +223,34 @@ inline std::vector<int> parseOutVars(const std::string& s, std::string& err) {
   return r;
 }
 
+// The movies: name, file suffix, what it shows
+struct MovieInfo { const char* key; const char* suffix; const char* label; };
+inline const std::vector<MovieInfo>& movieList() {
+  static const std::vector<MovieInfo> v = {
+    { "fog", "", "the ground fog in 3D" },
+    { "vort", "_vort", "vertical vorticity in 3D (red cyclonic, blue anticyclonic)" },
+    { "sfcvort", "_sfcvort", "surface vorticity on the ground in 3D, the vortex above it" },
+    { "sfcwind", "_sfcwind", "surface wind speed on the ground in 3D, the vortex above it" },
+    { "swath", "_swath", "the max wind swath on the ground in 3D, the vortex above it" },
+  };
+  return v;
+}
+// Which movies to make, from a list like "fog sfcwind" or "all". Returns indices into movieList() or an error.
+inline std::vector<int> parseMovies(const std::string& s, std::string& err) {
+  std::vector<int> r; err.clear();
+  std::string t = s; for (auto& c : t) if (c == ',' || c == ';') c = ' ';
+  std::istringstream is(t); std::string w;
+  while (is >> w) {
+    std::string lw = w; std::transform(lw.begin(), lw.end(), lw.begin(), ::tolower);
+    if (lw == "all") { r.clear(); for (int i = 0; i < (int)movieList().size(); i++) r.push_back(i); return r; }
+    int f = -1; for (int i = 0; i < (int)movieList().size(); i++) if (lw == movieList()[i].key) f = i;
+    if (f < 0) { err = "unknown movie '" + w + "' (choose from: all"; for (auto& m : movieList()) err += std::string(", ") + m.key; err += ")"; return r; }
+    if (std::find(r.begin(), r.end(), f) == r.end()) r.push_back(f);
+  }
+  if (r.empty()) err = "movies lists no movies (use movie = 'off' for none)";
+  return r;
+}
+
 // --------------------------------------------------------------- namelist ----
 // Fortran-style:   &vortexlab  key = value,  ...  /     ('!' starts a comment)
 inline bool readNamelist(const std::string& file, Params& p, std::string& err, std::vector<std::string>& warnings) {
@@ -272,6 +302,11 @@ inline bool readNamelist(const std::string& file, Params& p, std::string& err, s
       std::string e; parseOutVars(v, e); if (!e.empty()) { err = "line " + std::to_string(lines[i]) + ": " + e; return false; }
       p.output_vars = v; continue;
     }
+    if (k == "movies") {
+      std::string v = items[i].second; v.erase(std::remove(v.begin(), v.end(), '\''), v.end()); v.erase(std::remove(v.begin(), v.end(), '"'), v.end());
+      std::string e; parseMovies(v, e); if (!e.empty()) { err = "line " + std::to_string(lines[i]) + ": " + e; return false; }
+      p.movies = v; continue;
+    }
     const ParamDef* d = findParam(k);
     if (!d) { warnings.push_back("line " + std::to_string(lines[i]) + ": unknown setting '" + items[i].first + "' ignored"); continue; }
     const std::string e = setParam(p, *d, items[i].second);
@@ -299,6 +334,8 @@ inline bool writeNamelist(const std::string& file, const Params& p) {
   }
   fprintf(f, "  %-12s = %-14s ! which 3D fields to write: all, or a list of fog zvort winterp wspd uinterp vinterp prspert thpert kmh\n",
           "output_vars", ("'" + p.output_vars + "',").c_str());
+  fprintf(f, "  %-12s = %-14s ! which movies to make: all, or a list of fog vort sfcvort sfcwind swath\n",
+          "movies", ("'" + p.movies + "',").c_str());
   fprintf(f, " /\n");
   fclose(f); return true;
 }

@@ -17,6 +17,7 @@
 #include "model.h"
 #include "ncwriter.h"
 #include "render.h"
+#include "surface.h"
 #include "ui.h"
 #include <csignal>
 #include <chrono>
@@ -134,11 +135,15 @@ static void printSummary(const Params& p, const DeviceInfo& dev) {
 #endif
   printf("  %s Output: %d variable%s x %.0f frames (every %g s) = about %s of NetCDF\n", ui::dot(), nv, nv == 1 ? "" : "s", frames, p.tapfrq,
          fmtMB(nv * g.cells * 4.0 * frames).c_str());
+  if (p.forcing > 0.5)
+    printf("  %s Updraft forcing from %.2f to %.2f km high (%.2f m/s2 at its middle, %.2f km radius)\n", ui::dot(),
+           std::max(0.0, p.fzc - p.fdep / 2), p.fzc + p.fdep / 2, p.fB, p.frad);
   if (p.follow_domain > 0.5)
     printf("  %s Domain follows the storm at %g m/s in x (the mean of usfc and utop)\n", ui::dot(), 0.5 * (p.usfc + p.utop));
   if (p.movie > 0.5) {
     const double mf = floor(p.timax * 60 / p.movie_frq + 1e-9) + 1;
-    printf("  %s Movie: %.0f frames (every %g s) = %.1f s of video at %d frames per second\n", ui::dot(), mf, p.movie_frq, mf / kMovieFps, kMovieFps);
+    std::string e, names; for (int k : parseMovies(p.movies, e)) names += std::string(names.empty() ? "" : ", ") + movieList()[k].key;
+    printf("  %s Movies (%s): %.0f frames each (every %g s) = %.1f s of video at %d frames per second\n", ui::dot(), names.c_str(), mf, p.movie_frq, mf / kMovieFps, kMovieFps);
   }
 }
 
@@ -152,6 +157,7 @@ static void printSettings(const Params& p) {
     printf("   %s%3d%s  %s%-14s%s = %s%-14s%s %s%s%s\n", ui::accent(), i, ui::rst(), ui::bold(), d.key, ui::rst(), ui::value(), v.c_str(), ui::rst(), ui::gray(), d.label, ui::rst());
   }
   printf("   %s%3d%s  %s%-14s%s = %s%-14s%s %s%s%s\n", ui::accent(), i + 1, ui::rst(), ui::bold(), "output_vars", ui::rst(), ui::value(), p.output_vars.c_str(), ui::rst(), ui::gray(), "3D fields to write (all, or a list)", ui::rst());
+  printf("   %s%3d%s  %s%-14s%s = %s%-14s%s %s%s%s\n", ui::accent(), i + 2, ui::rst(), ui::bold(), "movies", ui::rst(), ui::value(), p.movies.c_str(), ui::rst(), ui::gray(), "Which movies to make (all, or a list)", ui::rst());
 }
 
 static bool editSetting(Params& p, int num) {
@@ -161,6 +167,12 @@ static bool editSetting(Params& p, int num) {
     std::string v = ask("    output_vars [" + p.output_vars + "]: "); if (v.empty()) return true;
     std::string e; parseOutVars(v, e); if (!e.empty()) { printf("    %s %s\n", ui::bang(), e.c_str()); return false; }
     p.output_vars = v; p.preset = "custom"; return true;
+  }
+  if (num == (int)defs.size() + 2) {
+    for (auto& mv : movieList()) printf("      %-8s %s\n", mv.key, mv.label);
+    std::string v = ask("    movies (all, or a list) [" + p.movies + "]: "); if (v.empty()) return true;
+    std::string e; parseMovies(v, e); if (!e.empty()) { printf("    %s %s\n", ui::bang(), e.c_str()); return false; }
+    p.movies = v; p.preset = "custom"; return true;
   }
   if (num < 1 || num > (int)defs.size()) { printf("    %s No setting number %d\n", ui::bang(), num); return false; }
   const ParamDef& d = defs[num - 1];
@@ -386,19 +398,50 @@ static int run(const Params& p, const std::string& outDir, bool interactive) {
   bool hasFog = false; for (int vi : vars) if (std::string(outVars()[vi].nc) == "fog") hasFog = true;
   writeVisitFiles(base, ncName, p, hasFog);
 
-  // fog movie
-  FILE* mov = nullptr; FogRenderer fr; long movFrames = 0; const std::string movName = base + ".mp4";
+  // movies (movieList()): each one is its own ffmpeg; the map movies update their swaths after every step
+  struct Movie { int kind; std::string name; FILE* f; long frames; };
+  std::vector<Movie> movies; FogRenderer fr; SurfaceFields sfc; bool needSfc = false;
+  const float zsign = p.fcor < 0 ? -1.f : 1.f;   // cyclonic: the sense of the background rotation
   if (p.movie > 0.5) {
-    const std::string ff = findFfmpeg();
-    if (ff.empty()) printf("  note: ffmpeg was not found, so no .mp4 is made. Install ffmpeg, or put ffmpeg.exe next to VL.exe.\n");
-    else { fr.init(); mov = openMovie(ff, movName, fr.W, fr.H); if (!mov) printf("  note: could not start ffmpeg, so no .mp4 is made.\n"); }
+    std::string e; const std::vector<int> kinds = parseMovies(p.movies, e);
+    const std::string ff = e.empty() ? findFfmpeg() : "";
+    if (!e.empty()) printf("  note: %s, so no movies are made.\n", e.c_str());
+    else if (ff.empty()) printf("  note: ffmpeg was not found, so no movies are made. Install ffmpeg, or put ffmpeg.exe next to VL.exe.\n");
+    else for (int k : kinds) {
+      if (k >= 2 && !needSfc) { sfc.init(NX, NY, m.dx, m.umove, p.timax * 60); sfc.update(m.u, m.v, m.t); needSfc = true; }   // the ground movies
+      if (!fr.img) fr.init();
+      Movie mv{ k, base + movieList()[k].suffix + ".mp4", nullptr, 0 };
+      mv.f = openMovie(ff, mv.name, fr.W, fr.H);
+      if (mv.f) movies.push_back(mv); else printf("  note: could not start ffmpeg for %s.\n", mv.name.c_str());
+    }
   }
   auto movieFrame = [&]() {
-    if (!mov) return;
-    const size_t bytes = (size_t)fr.W * fr.H * 3;
-    if (fwrite(fr.render(m.tr, NX, NY, NZ, m.dx, m.dz, m.umove * m.t, m.vmove * m.t), 1, bytes, mov) == bytes) { movFrames++; return; }
-    printf("\n  note: ffmpeg stopped taking frames; the movie ends here.\n");
-    closeMovie(mov); mov = nullptr;
+    const real* zc = nullptr;   // 3D vorticity, computed once per frame time when a movie needs it
+    auto vortNow = [&]() { if (!zc) zc = m.centerVorticity(); return zc; };
+    const double sx = m.umove * m.t, sy = m.vmove * m.t; const float zm = (float)p.movie_zeta;
+    for (auto& mv : movies) {
+      if (!mv.f) continue;
+      const unsigned char* px; const size_t bytes = (size_t)fr.W * fr.H * 3;
+      if (mv.kind == 0) px = fr.render(m.tr, NX, NY, NZ, m.dx, m.dz, sx, sy);
+      else if (mv.kind == 1) {
+        unsigned char* q = fr.render(vortNow(), NX, NY, NZ, m.dx, m.dz, sx, sy, R3_VORT, zm, zsign);
+        labelFrame(q, fr.W, fr.H, "Vertical vorticity", "red = cyclonic, blue = anticyclonic", m.t); px = q;
+      } else {   // a surface field on the ground, the vortex as a faint white column
+        GroundTex g; g.ny = NY; g.zmax = zm; g.zsign = zsign;
+        if (mv.kind == 2) { g.f = sfc.cz; g.w = NX; g.cmap = 1; }
+        else if (mv.kind == 3) { g.f = sfc.cw; g.w = NX; }
+        else { g.f = sfc.sw; g.w = sfc.NXc; g.shift = sfc.shiftAt(m.t); }
+        unsigned char* q = fr.render(vortNow(), NX, NY, NZ, m.dx, m.dz, sx, sy, R3_GHOST, zm, zsign, g);
+        static const char* titles[3] = { "Surface vorticity", "Surface wind speed", "Max wind swath" };
+        labelFrame(q, fr.W, fr.H, titles[mv.kind - 2], "on the ground (lowest model level); white: the vortex above", m.t);
+        const int cw = fr.W / 2, ch = std::max(10, fr.H / 45);
+        colorbar(q, fr.W, fr.H, (fr.W - cw) / 2, (fr.W + cw) / 2, fr.H - ch - fr.H / 14, fr.H - fr.H / 14, mv.kind == 2, zm, zsign);
+        px = q;
+      }
+      if (fwrite(px, 1, bytes, mv.f) == bytes) { mv.frames++; continue; }
+      printf("\n  note: ffmpeg stopped taking frames; %s ends here.\n", mv.name.c_str());
+      closeMovie(mv.f); mv.f = nullptr;
+    }
   };
 
   std::vector<float> host(n);
@@ -416,7 +459,7 @@ static int run(const Params& p, const std::string& outDir, bool interactive) {
   const double tEnd = p.timax * 60, tap = p.tapfrq, dDiag = tap / 8;
   ui::section("Run");
   printf("  Writing %s%s%s\n          %s%s%s\n          %s%s%s\n", ui::gray(), ncName.c_str(), ui::rst(), ui::gray(), csvName.c_str(), ui::rst(), ui::gray(), nmlName.c_str(), ui::rst());
-  if (mov) printf("          %s%s%s\n", ui::gray(), movName.c_str(), ui::rst());
+  for (auto& mv : movies) printf("          %s%s%s\n", ui::gray(), mv.name.c_str(), ui::rst());
   printf("  Press %sCtrl+C%s to stop early (the files stay valid).\n\n", ui::bold(), ui::rst());
   printf("%s   time (m:s)   dt (s)    step  max wind   max w   min w   min p'   max zeta   steps/s   frame%s\n", ui::accent(), ui::rst());
   printf("%s                                   (m/s)   (m/s)   (m/s)    (hPa)      (1/s)%s\n", ui::gray(), ui::rst());
@@ -430,14 +473,15 @@ static int run(const Params& p, const std::string& outDir, bool interactive) {
   double nextOut = tap, nextDiag = dDiag, nextMovie = p.movie_frq; int frame = 1;
   signal(SIGINT, onSigint);
   while (m.t < tEnd - 1e-9 && !g_stop) {
-    m.dtLimit = std::min(std::min(nextOut, tEnd), mov ? nextMovie : 1e300) - m.t;   // land exactly on output times
+    m.dtLimit = std::min(std::min(nextOut, tEnd), movies.empty() ? 1e300 : nextMovie) - m.t;   // land exactly on output times
     m.step();
     if (m.blown) {
       printf("\n\n  %s The model became numerically unstable at t = %.1f s (winds blew up).\n", ui::bang(), m.t);
       printf("    Try a lower cfl, a smaller dtmax, more diffusion (larger kconst or kdiff6), or a coarser grid.\n");
       break;
     }
-    if (mov && (m.t >= nextMovie - 1e-6 || m.t >= tEnd - 1e-6)) { movieFrame(); while (nextMovie <= m.t + 1e-6) nextMovie += p.movie_frq; }
+    if (needSfc) sfc.update(m.u, m.v, m.t);
+    if (!movies.empty() && (m.t >= nextMovie - 1e-6 || m.t >= tEnd - 1e-6)) { movieFrame(); while (nextMovie <= m.t + 1e-6) nextMovie += p.movie_frq; }
     const bool out = m.t >= nextOut - 1e-6 || m.t >= tEnd - 1e-6;
     if (out || m.t >= nextDiag - 1e-9) {
       m.makeFrame(); d = m.diagnostics(); csvRow(d);
@@ -464,15 +508,18 @@ static int run(const Params& p, const std::string& outDir, bool interactive) {
   printf("\n  %s%s%s%s at t = %s after %ld steps (%.1f s of computing, %.1f steps/s).\n", ui::bold(), g_stop || m.blown ? ui::value() : ui::strong(),
          g_stop ? "Stopped" : (m.blown ? "Ended" : "Finished"), ui::rst(), fmtTime(m.t).c_str(), m.nstep, el, el > 0 ? m.nstep / el : 0);
   printf("  Wrote %d frames to %s\n", recs, ncName.c_str());
-  if (mov) {
-    printf("  Finishing the movie...\r"); fflush(stdout);
-    const int rc = closeMovie(mov);
-    printf("  %s %ld frames (%.1f s) to %s\n", rc == 0 ? "Wrote" : "ffmpeg reported a problem; wrote", movFrames, (double)movFrames / kMovieFps, movName.c_str());
+  if (!movies.empty()) {
+    printf("  Finishing the movies...\r"); fflush(stdout);
+    for (auto& mv : movies) {
+      const int rc = mv.f ? closeMovie(mv.f) : 1;
+      printf("  %s %ld frames (%.1f s) to %s\n", rc == 0 ? "Wrote" : "ffmpeg reported a problem; wrote", mv.frames, (double)mv.frames / kMovieFps, mv.name.c_str());
+    }
     if (interactive) {
-      const std::string a = ask(ui::prompt("Keep the fog video? [Y/n]: "));
-      if (a == "n" || a == "N") { std::error_code e; std::filesystem::remove(movName, e); printf("  Video deleted.\n"); }
+      const std::string a = ask(ui::prompt(movies.size() == 1 ? "Keep the video? [Y/n]: " : "Keep the videos? [Y/n]: "));
+      if (a == "n" || a == "N") { for (auto& mv : movies) { std::error_code e; std::filesystem::remove(mv.name, e); } printf("  Deleted.\n"); }
     }
   }
+  sfc.release();
   fr.release();
 #ifdef _WIN32
   ui::section("View it");

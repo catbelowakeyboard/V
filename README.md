@@ -93,16 +93,32 @@ Each run gets its own folder inside `output` (or the `--out` folder), named
 - `..._open_in_visit.bat` (Windows): double-click it to open the run in VisIt with that script.
 - `..._timeseries.csv`: max wind, max vorticity, min pressure, etc. over time.
 - `..._namelist.input`: the exact settings, to run it again with `VL.exe --namelist`.
-- `vortexlab_<preset>_<date>.mp4`: a movie of the fog, rendered as the run goes (see below).
+- `vortexlab_<preset>_<date>.mp4`, `..._vort.mp4`, `..._sfcvort.mp4`, `..._sfcwind.mp4`, `..._swath.mp4`: movies
+  rendered as the run goes (see below).
 
-### Movie
+### Movies
 
-With `movie = 'on'` (the default), VL.exe renders the fog in 3D every `movie_frq` seconds of
-the run (default 2 s) and saves it as a high-quality `.mp4` that plays 60 frames per second,
-so a 20-minute run gives a 10-second movie (1920x1080 on the GPU, 640x360 on the CPU build). It
-needs [ffmpeg](https://ffmpeg.org/download.html): on the PATH, or `ffmpeg.exe` next to
-`VL.exe`. Without ffmpeg the run still works and just skips the movie. From the menu, VL.exe
-asks after the run whether to keep the video.
+With `movie = 'on'` (the default), VL.exe takes a movie frame every `movie_frq` seconds of the
+run (default 2 s) and saves high-quality `.mp4` files that play 60 frames per second, so a
+20-minute run gives 10-second movies. `movies` picks which ones (default: `all`):
+
+| `movies` | File | What it shows |
+|---|---|---|
+| `fog` | `.mp4` | The ground fog in 3D |
+| `vort` | `_vort.mp4` | Vertical vorticity in 3D: red cyclonic, blue anticyclonic |
+| `sfcvort` | `_sfcvort.mp4` | Surface vorticity painted on the ground in 3D, the vortex above it in white |
+| `sfcwind` | `_sfcwind.mp4` | Surface wind speed on the ground in 3D, the vortex above it |
+| `swath` | `_swath.mp4` | The max wind swath on the ground in 3D (the whole track with `follow_domain`), the vortex above it |
+
+The movies are 1920x1080 on the GPU and 640x360 on the CPU build, all in the same 3D view.
+"Surface" is the lowest model level. Winds use the storm-scale wind color table of the
+Idealized viewer (0-100 kt). `movie_zeta` sets the vorticity that gets the full red or blue
+(default 1 /s); the 3D views show vorticity above 15% of it. With `follow_domain` on, the swath
+is kept over the ground, so it shows the whole track behind the storm.
+
+The movies need [ffmpeg](https://ffmpeg.org/download.html): on the PATH, or `ffmpeg.exe` next
+to `VL.exe`. Without ffmpeg the run still works and just skips them. From the menu, VL.exe asks
+after the run whether to keep the videos.
 
 ### In VisIt
 

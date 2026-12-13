@@ -43,8 +43,8 @@
   forcing      = 'off',         ! Steady buoyancy forcing: off on
   fB           = 0.5,           ! Peak buoyancy [m/s2]
   frad         = 0.4,           ! Forcing radius [km]
-  fzc          = 1.2,           ! Forcing center height [km]
-  fdep         = 1.6,           ! Forcing depth [km]
+  fzc          = 1.2,           ! Height of the forcing's middle (it spans fzc - fdep/2 to fzc + fdep/2) [km]
+  fdep         = 1.6,           ! How deep the forcing is (bottom to top) [km]
 
  ! ---- Initial vortex ----
   vtype        = 'lamb',        ! Vortex profile: none rankine lamb  (CM1: iinit)
@@ -70,7 +70,9 @@
 
  ! ---- Output ----
   tapfrq       = 10,            ! Output interval (saved 3D frames) [s]  (CM1: tapfrq)
-  movie        = 'on',          ! Make an .mp4 of the fog as the run goes (needs ffmpeg): off on
-  movie_frq    = 120,           ! Movie frame interval (the movie plays 60 frames per second) [s]
+  movie        = 'on',          ! Make .mp4 movies as the run goes (needs ffmpeg); which ones: movies: off on
+  movie_frq    = 120,           ! Movie frame interval (the movies play 60 frames per second) [s]
+  movie_zeta   = 1,             ! Vorticity movies: full red / blue at this vorticity [1/s]
   output_vars  = ' fog zvort winterp wspd', ! which 3D fields to write: all, or a list of fog zvort winterp wspd uinterp vinterp prspert thpert kmh
+  movies       = 'all',         ! which movies to make: all, or a list of fog vort sfcvort sfcwind swath
  /
