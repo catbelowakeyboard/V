@@ -438,13 +438,23 @@ class AxiModel {
     }
     const pr = this.pressure(); let pmin = 0;
     for (let k = 0; k < this.n; k++) if (pr[k] < pmin) pmin = pr[k];
-    return { t: this.t, vmax: Math.abs(vmax), rmw: this.r[kv % nI] / 1000, zmw: this.z[Math.floor(kv / nI)] / 1000,
+    // max vertical vorticity ζ = dv/dr + v/r (on the axis: 2 v1/dr)
+    let zvmax = 0; const dr = this.dr, r = this.r, v = this.v;
+    for (let j = 0; j <= NZ; j++) {
+      const o = j * nI;
+      for (let i = 0; i < NR; i++) {
+        const z = i === 0 ? 2 * v[o + 1] / dr : (v[o + i + 1] - v[o + i - 1]) / (2 * dr) + v[o + i] / r[i];
+        if (z > zvmax) zvmax = z;
+      }
+    }
+    return { t: this.t, zvmax, vmax: Math.abs(vmax), rmw: this.r[kv % nI] / 1000, zmw: this.z[Math.floor(kv / nI)] / 1000,
              wmax, wmin, umin: -umin, pmin, ke: ke / 1e12 };
   }
 }
 AxiModel.series = [
   { key: 'vmax', label: 'Max tangential wind', units: 'm/s' },
   { key: 'pmin', label: 'Min pressure perturbation', units: 'hPa' },
+  { key: 'zvmax', label: 'Max vertical vorticity', units: 's⁻¹' },
   { key: 'wmax', label: 'Max updraft', units: 'm/s' },
   { key: 'wmin', label: 'Max downdraft (min w)', units: 'm/s' },
   { key: 'umin', label: 'Max inflow speed', units: 'm/s' },
