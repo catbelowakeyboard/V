@@ -1,0 +1,10 @@
+! A tiny, fast run for the automated checks (a few seconds on a CPU).
+ &vortexlab
+  preset      = 'tornado',
+  nx          = 32,
+  ny          = 32,
+  nz          = 16,
+  timax       = 1,
+  tapfrq      = 15,
+  output_vars = 'all',
+ /

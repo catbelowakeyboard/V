@@ -16,13 +16,16 @@
 #include "params.h"
 #include "model.h"
 #include "ncwriter.h"
+#include "render.h"
+#include "ui.h"
 #include <csignal>
 #include <chrono>
 #include <ctime>
+#include <filesystem>
 #include <iostream>
 #include <string>
 
-static const char* VL_VERSION = "1.0";
+static const char* VL_VERSION = "2.0";
 static volatile sig_atomic_t g_stop = 0;
 static void onSigint(int) { g_stop = 1; }
 
@@ -42,7 +45,46 @@ static std::string withCommas(long v) { std::string s = std::to_string(v); for (
 static bool fileExists(const std::string& f) { FILE* x = fopen(f.c_str(), "r"); if (x) { fclose(x); return true; } return false; }
 static std::string joinPath(const std::string& dir, const std::string& f) {
   if (dir.empty() || dir == ".") return f;
-  const char last = dir.back(); return (last == '/' || last == '\\') ? dir + f : dir + "/" + f;
+#ifdef _WIN32
+  const char* sep = "\\";
+#else
+  const char* sep = "/";
+#endif
+  const char last = dir.back(); return (last == '/' || last == '\\') ? dir + f : dir + sep + f;
+}
+
+// ------------------------------------------------------------------- movie ----
+// The fog movie is rendered here and encoded by ffmpeg (found next to VL.exe or on the PATH).
+static std::string g_exeDir;
+static std::string findFfmpeg() {
+#ifdef _WIN32
+  const std::string local = joinPath(g_exeDir, "ffmpeg.exe");
+  if (!g_exeDir.empty() && fileExists(local)) return local;
+  if (system("ffmpeg -version >nul 2>&1") == 0) return "ffmpeg";
+#else
+  const std::string local = joinPath(g_exeDir, "ffmpeg");
+  if (!g_exeDir.empty() && fileExists(local)) return local;
+  if (system("ffmpeg -version >/dev/null 2>&1") == 0) return "ffmpeg";
+#endif
+  return "";
+}
+// raw RGB frames on stdin -> H.264 .mp4 at 24 frames per second
+static FILE* openMovie(const std::string& ffmpeg, const std::string& out, int w, int h) {
+  std::string cmd = "\"" + ffmpeg + "\" -loglevel error -y -f rawvideo -pix_fmt rgb24 -s " + std::to_string(w) + "x" + std::to_string(h) +
+                    " -r 24 -i - -c:v libx264 -crf 20 -pix_fmt yuv420p -movflags +faststart \"" + out + "\"";
+#ifdef _WIN32
+  cmd = "\"" + cmd + "\"";   // cmd.exe drops the outer pair of quotes
+  return _popen(cmd.c_str(), "wb");
+#else
+  return popen(cmd.c_str(), "w");
+#endif
+}
+static int closeMovie(FILE* f) {
+#ifdef _WIN32
+  return _pclose(f);
+#else
+  return pclose(f);
+#endif
 }
 
 // ------------------------------------------------------------------ device ----
@@ -56,7 +98,7 @@ static DeviceInfo setupDevice(int dev) {
     d.name = "no NVIDIA GPU found";
     return d;
   }
-  if (dev < 0 || dev >= count) dev = 0;
+  if (dev < 0 || dev >= count) { fprintf(stderr, "  note: there is no GPU %d (found %d); using GPU 0\n", dev, count); dev = 0; }
   CUDA_CHECK(cudaSetDevice(dev));
   cudaDeviceProp pr; CUDA_CHECK(cudaGetDeviceProperties(&pr, dev));
   size_t fr = 0, tot = 0; CUDA_CHECK(cudaMemGetInfo(&fr, &tot));
@@ -79,29 +121,36 @@ static void printSummary(const Params& p, const DeviceInfo& dev) {
   const GridInfo g = gridInfo(p);
   std::string e; const int nv = (int)parseOutVars(p.output_vars, e).size();
   const double frames = floor(p.timax * 60 / p.tapfrq + 1e-9) + 1 + (fmod(p.timax * 60, p.tapfrq) > 1e-6 ? 1 : 0);
-  printf("  Grid %d x %d x %d = %s cells; dx = dy = %.1f m, dz = %.1f m; domain %.2f x %.2f x %.2f km\n",
-         (int)p.nx, (int)p.ny, (int)p.nz, withCommas(g.cells).c_str(), g.dx, g.dz, p.L, g.ly, p.H);
+  printf("  %s Grid %s%d x %d x %d%s = %s cells; dx = dy = %.1f m, dz = %.1f m; domain %.2f x %.2f x %.2f km\n",
+         ui::dot(), ui::bold(), (int)p.nx, (int)p.ny, (int)p.nz, ui::rst(), withCommas(g.cells).c_str(), g.dx, g.dz, p.L, g.ly, p.H);
   const double need = Model3D::deviceBytes(p);
 #if VL_GPU
-  printf("  Needs about %s of GPU memory (%s free)%s\n", fmtMB(need).c_str(), fmtMB(dev.freeBytes).c_str(),
-         need > 0.95 * dev.freeBytes ? "  <-- TOO LARGE: lower nx, ny or nz" : "");
+  const bool big = need > 0.95 * dev.freeBytes;
+  printf("  %s Needs about %s of GPU memory (%s free)%s%s%s\n", ui::dot(), fmtMB(need).c_str(), fmtMB(dev.freeBytes).c_str(),
+         big ? ui::red() : "", big ? "  <-- TOO LARGE: lower nx, ny or nz" : "", big ? ui::rst() : "");
 #else
-  (void)dev; printf("  Needs about %s of memory\n", fmtMB(need).c_str());
+  (void)dev; printf("  %s Needs about %s of memory\n", ui::dot(), fmtMB(need).c_str());
 #endif
-  printf("  Output: %d variable%s x %.0f frames (every %g s) = about %s of NetCDF\n", nv, nv == 1 ? "" : "s", frames, p.tapfrq,
+  printf("  %s Output: %d variable%s x %.0f frames (every %g s) = about %s of NetCDF\n", ui::dot(), nv, nv == 1 ? "" : "s", frames, p.tapfrq,
          fmtMB(nv * g.cells * 4.0 * frames).c_str());
+  if (p.follow_domain > 0.5)
+    printf("  %s Domain follows the storm at %g m/s in x (the mean of usfc and utop)\n", ui::dot(), 0.5 * (p.usfc + p.utop));
+  if (p.movie > 0.5) {
+    const double mf = floor(p.timax * 60 / p.movie_frq + 1e-9) + 1;
+    printf("  %s Movie: %.0f frames (every %g s) = %.1f s of video at 24 frames per second\n", ui::dot(), mf, p.movie_frq, mf / 24);
+  }
 }
 
 static void printSettings(const Params& p) {
-  printf("\n  Settings (preset: %s)\n", p.preset.c_str());
+  ui::section("Settings  (preset: " + p.preset + ")");
   const char* group = ""; int i = 0;
   for (auto& d : paramDefs()) {
     i++;
-    if (strcmp(group, d.group) != 0) { group = d.group; printf("   %s\n", group); }
+    if (strcmp(group, d.group) != 0) { group = d.group; printf("   %s%s%s\n", ui::magenta(), group, ui::rst()); }
     std::string v = fmtVal(d, p); if (*d.unit) v += std::string(" ") + d.unit;
-    printf("   %3d  %-8s = %-14s %s\n", i, d.key, v.c_str(), d.label);
+    printf("   %s%3d%s  %s%-14s%s = %s%-14s%s %s%s%s\n", ui::cyan(), i, ui::rst(), ui::bold(), d.key, ui::rst(), ui::yellow(), v.c_str(), ui::rst(), ui::gray(), d.label, ui::rst());
   }
-  printf("   %3d  %-8s = %-14s %s\n", i + 1, "output_vars", p.output_vars.c_str(), "3D fields to write (all, or a list)");
+  printf("   %s%3d%s  %s%-14s%s = %s%-14s%s %s%s%s\n", ui::cyan(), i + 1, ui::rst(), ui::bold(), "output_vars", ui::rst(), ui::yellow(), p.output_vars.c_str(), ui::rst(), ui::gray(), "3D fields to write (all, or a list)", ui::rst());
 }
 
 static bool editSetting(Params& p, int num) {
@@ -109,73 +158,76 @@ static bool editSetting(Params& p, int num) {
   if (num == (int)defs.size() + 1) {
     printf("    Variables: fog zvort winterp wspd uinterp vinterp prspert thpert kmh  (or: all)\n");
     std::string v = ask("    output_vars [" + p.output_vars + "]: "); if (v.empty()) return true;
-    std::string e; parseOutVars(v, e); if (!e.empty()) { printf("    ! %s\n", e.c_str()); return false; }
+    std::string e; parseOutVars(v, e); if (!e.empty()) { printf("    %s %s\n", ui::bang(), e.c_str()); return false; }
     p.output_vars = v; p.preset = "custom"; return true;
   }
-  if (num < 1 || num > (int)defs.size()) { printf("    ! No setting number %d\n", num); return false; }
+  if (num < 1 || num > (int)defs.size()) { printf("    %s No setting number %d\n", ui::bang(), num); return false; }
   const ParamDef& d = defs[num - 1];
   std::string v;
   if (d.type == P_CHOICE) {
     for (size_t k = 0; k < d.opts.size(); k++) printf("      %zu  %-8s %s\n", k + 1, d.opts[k].first.c_str(), d.opts[k].second.c_str());
-    v = ask(std::string("    ") + d.key + " [" + fmtVal(d, p) + "]: "); if (v.empty()) return true;
+    v = ask(std::string("    ") + d.key + " (name or list number) [" + fmtVal(d, p) + "]: "); if (v.empty()) return true;
+    // an option name wins over a list number: for adv, "3" means 3rd order, not list entry 3
+    bool named = false; for (auto& o : d.opts) if (o.first == v) named = true;
     char* end; long k = strtol(v.c_str(), &end, 10);
-    if (*end == 0 && k >= 1 && k <= (long)d.opts.size()) v = d.opts[k - 1].first;
+    if (!named && *end == 0 && k >= 1 && k <= (long)d.opts.size()) v = d.opts[k - 1].first;
   } else {
     char hint[160];
-    if (d.type == P_POW2) snprintf(hint, sizeof hint, "power of 2, %g-%g", d.lo, d.hi); else snprintf(hint, sizeof hint, "%g-%g", d.lo, d.hi);
+    snprintf(hint, sizeof hint, "%g-%g", d.lo, d.hi);
     v = ask(std::string("    ") + d.key + " (" + d.label + (*d.unit ? std::string(", ") + d.unit : "") + "; " + hint + ") [" + fmtVal(d, p) + "]: ");
     if (v.empty()) return true;
   }
   const std::string e = setParam(p, d, v);
-  if (!e.empty()) { printf("    ! %s\n", e.c_str()); return false; }
+  if (!e.empty()) { printf("    %s %s\n", ui::bang(), e.c_str()); return false; }
   p.preset = "custom"; return true;
 }
 
 // Interactive menu. Returns true to run with the chosen settings.
 static bool menu(Params& p, const DeviceInfo& dev) {
-  printf("\n  Pick a starting point:\n");
+  ui::section("Pick a starting point");
   const auto& pl = presetList();
-  for (size_t i = 0; i < pl.size(); i++) printf("   %zu  %s\n", i + 1, pl[i].label);
-  printf("   %zu  Load settings from a namelist file\n", pl.size() + 1);
-  printf("   q  Quit\n");
+  for (size_t i = 0; i < pl.size(); i++) printf("   %s%zu%s  %s\n", ui::cyan(), i + 1, ui::rst(), pl[i].label);
+  printf("   %s%zu%s  Load settings from a namelist file\n", ui::cyan(), pl.size() + 1, ui::rst());
+  printf("   %sq%s  Quit\n", ui::cyan(), ui::rst());
   for (;;) {
-    std::string c = ask("  Choice [1]: ");
+    std::string c = ask("\n" + ui::prompt("Choice [1]: "));
     if (c == "q" || c == "Q") return false;
     if (c.empty()) c = "1";
     char* end; long k = strtol(c.c_str(), &end, 10);
     if (*end == 0 && k >= 1 && k <= (long)pl.size()) { applyPreset(p, pl[k - 1].key); break; }
     if (*end == 0 && k == (long)pl.size() + 1) {
-      std::string f = ask("  Namelist file [namelist.input]: "); if (f.empty()) f = "namelist.input";
+      std::string f = ask(ui::prompt("Namelist file [namelist.input]: ")); if (f.empty()) f = "namelist.input";
       std::string err; std::vector<std::string> warn; Params q;
-      if (!readNamelist(f, q, err, warn)) { printf("  ! %s\n", err.c_str()); continue; }
+      if (!readNamelist(f, q, err, warn)) { printf("  %s %s\n", ui::bang(), err.c_str()); continue; }
       for (auto& w : warn) printf("  note: %s\n", w.c_str());
       p = q; break;
     }
-    printf("  ! Type a number from the list, or q\n");
+    printf("  %s Type a number from the list, or q\n", ui::bang());
   }
   for (;;) {
     printSettings(p);
     printf("\n"); printSummary(p, dev);
-    printf("\n  Type a setting number to change it, or:  r = run   s = save as namelist.input   p = other preset   q = quit\n");
-    std::string c = ask("  > ");
+    printf("\n  Type a setting number to change it, or:  %sr%s run   %ss%s save as namelist.input   %sp%s other preset   %sq%s quit\n",
+           ui::green(), ui::rst(), ui::cyan(), ui::rst(), ui::cyan(), ui::rst(), ui::cyan(), ui::rst());
+    std::string c = ask(ui::prompt(""));
     if (c.empty()) continue;
     if (c == "q" || c == "Q") return false;
     if (c == "r" || c == "R") {
 #if VL_GPU
-      if (Model3D::deviceBytes(p) > 0.95 * dev.freeBytes) { printf("  ! Not enough GPU memory for this grid. Lower nx, ny or nz.\n"); continue; }
+      if (Model3D::deviceBytes(p) > 0.95 * dev.freeBytes) { printf("  %s Not enough GPU memory for this grid. Lower nx, ny or nz.\n", ui::bang()); continue; }
 #endif
       return true;
     }
     if (c == "s" || c == "S") {
-      std::string f = ask("  File name [namelist.input]: "); if (f.empty()) f = "namelist.input";
-      if (fileExists(f)) { std::string y = ask("  " + f + " exists. Overwrite? [y/N]: "); if (y != "y" && y != "Y") continue; }
+      std::string f = ask(ui::prompt("File name [namelist.input]: ")); if (f.empty()) f = "namelist.input";
+      if (fileExists(f)) { std::string y = ask(ui::prompt(f + " exists. Overwrite? [y/N]: ")); if (y != "y" && y != "Y") continue; }
       if (writeNamelist(f, p)) printf("  Saved %s. Run it later with:  VL.exe --namelist %s\n", f.c_str(), f.c_str());
-      else printf("  ! Could not write %s\n", f.c_str());
+      else printf("  %s Could not write %s\n", ui::bang(), f.c_str());
       continue;
     }
     if (c == "p" || c == "P") return menu(p, dev);
     char* end; long k = strtol(c.c_str(), &end, 10);
-    if (*end == 0) editSetting(p, (int)k); else printf("  ! Type a setting number, r, s, p or q\n");
+    if (*end == 0) editSetting(p, (int)k); else printf("  %s Type a setting number, r, s, p or q\n", ui::bang());
   }
 }
 
@@ -282,13 +334,23 @@ static void writeVisitFiles(const std::string& base, const std::string& ncName, 
 }
 
 // ---------------------------------------------------------------------- run ----
-static int run(const Params& p, const std::string& outDir) {
+// interactive: ask after the run whether to keep the video
+static int run(const Params& p, const std::string& outDir, bool interactive) {
   std::string err; const std::vector<int> vars = parseOutVars(p.output_vars, err);
-  if (!err.empty()) { fprintf(stderr, "  ! %s\n", err.c_str()); return 1; }
+  if (!err.empty()) { fprintf(stderr, "  %s %s\n", ui::bang(), err.c_str()); return 1; }
 
-  // output file names
+  // each run gets its own folder inside the output folder: <outDir>/vortexlab_<preset>_<date>/
   char stampb[32]; time_t now = time(nullptr); strftime(stampb, sizeof stampb, "%Y%m%d_%H%M%S", localtime(&now));
-  const std::string base = joinPath(outDir, "vortexlab_" + p.preset + "_" + stampb);
+  std::string runName = "vortexlab_" + p.preset + "_" + stampb;
+  std::error_code ec; std::filesystem::create_directories(outDir, ec);
+  for (int k = 2; !ec && std::filesystem::exists(joinPath(outDir, runName), ec); k++)   // two runs in the same second
+    runName = "vortexlab_" + p.preset + "_" + stampb + "_" + std::to_string(k);
+  const std::string runDir = joinPath(outDir, runName);
+  if (!ec) std::filesystem::create_directory(runDir, ec);
+  if (ec) { fprintf(stderr, "  %s Cannot create output folder %s: %s\n", ui::bang(), runDir.c_str(), ec.message().c_str()); return 1; }
+
+  // output file names (the files keep the run name, so they still make sense if moved)
+  const std::string base = joinPath(runDir, runName);
   const std::string ncName = base + ".nc", csvName = base + "_timeseries.csv", nmlName = base + "_namelist.input";
 
   printf("\n  Setting up the model...\n");
@@ -312,13 +374,28 @@ static int run(const Params& p, const std::string& outDir) {
   std::vector<NcWriter::Var3> v3;
   for (int vi : vars) { auto& o = outVars()[vi]; v3.push_back({ o.nc, { { "units", true, o.units, 0 }, { "long_name", true, o.longname, 0 } } }); }
   NcWriter nc;
-  if (!nc.open(ncName, NX, NY, NZ, xs, ys, zs, g, v3)) { fprintf(stderr, "  ! Cannot create %s\n", ncName.c_str()); return 1; }
+  if (!nc.open(ncName, NX, NY, NZ, xs, ys, zs, g, v3)) { fprintf(stderr, "  %s Cannot create %s\n", ui::bang(), ncName.c_str()); return 1; }
   FILE* csv = fopen(csvName.c_str(), "w");
-  if (!csv) { fprintf(stderr, "  ! Cannot create %s\n", csvName.c_str()); return 1; }
+  if (!csv) { fprintf(stderr, "  %s Cannot create %s\n", ui::bang(), csvName.c_str()); return 1; }
   fprintf(csv, "time_s,dt_s,step,max_wind_sfc_ms,max_wind_ms,max_zeta_sfc_s-1,max_zeta_s-1,min_pprime_hPa,max_w_ms,min_w_ms,mean_ke_m2s-2,center_x_km,center_y_km\n");
   writeNamelist(nmlName, p);
   bool hasFog = false; for (int vi : vars) if (std::string(outVars()[vi].nc) == "fog") hasFog = true;
   writeVisitFiles(base, ncName, p, hasFog);
+
+  // fog movie
+  FILE* mov = nullptr; FogRenderer fr; long movFrames = 0; const std::string movName = base + ".mp4";
+  if (p.movie > 0.5) {
+    const std::string ff = findFfmpeg();
+    if (ff.empty()) printf("  note: ffmpeg was not found, so no .mp4 is made. Install ffmpeg, or put ffmpeg.exe next to VL.exe.\n");
+    else { fr.init(); mov = openMovie(ff, movName, fr.W, fr.H); if (!mov) printf("  note: could not start ffmpeg, so no .mp4 is made.\n"); }
+  }
+  auto movieFrame = [&]() {
+    if (!mov) return;
+    const size_t bytes = (size_t)fr.W * fr.H * 3;
+    if (fwrite(fr.render(m.tr, NX, NY, NZ, m.dx, m.dz, m.umove * m.t, m.vmove * m.t), 1, bytes, mov) == bytes) { movFrames++; return; }
+    printf("\n  note: ffmpeg stopped taking frames; the movie ends here.\n");
+    closeMovie(mov); mov = nullptr;
+  };
 
   std::vector<float> host(n);
   auto writeFrame = [&]() {
@@ -333,27 +410,30 @@ static int run(const Params& p, const std::string& outDir) {
   };
 
   const double tEnd = p.timax * 60, tap = p.tapfrq, dDiag = tap / 8;
-  printf("  Writing %s\n          %s\n          %s\n", ncName.c_str(), csvName.c_str(), nmlName.c_str());
-  printf("  Press Ctrl+C to stop early (the files stay valid).\n\n");
-  printf("   time (m:s)   dt (s)    step  max wind   max w   min w   min p'   max zeta   steps/s   frame\n");
-  printf("                                   (m/s)   (m/s)   (m/s)    (hPa)      (1/s)\n");
+  ui::section("Run");
+  printf("  Writing %s%s%s\n          %s%s%s\n          %s%s%s\n", ui::gray(), ncName.c_str(), ui::rst(), ui::gray(), csvName.c_str(), ui::rst(), ui::gray(), nmlName.c_str(), ui::rst());
+  if (mov) printf("          %s%s%s\n", ui::gray(), movName.c_str(), ui::rst());
+  printf("  Press %sCtrl+C%s to stop early (the files stay valid).\n\n", ui::bold(), ui::rst());
+  printf("%s   time (m:s)   dt (s)    step  max wind   max w   min w   min p'   max zeta   steps/s   frame%s\n", ui::cyan(), ui::rst());
+  printf("%s                                   (m/s)   (m/s)   (m/s)    (hPa)      (1/s)%s\n", ui::gray(), ui::rst());
 
-  m.makeFrame(); Diag d = m.diagnostics(); csvRow(d); writeFrame();
+  m.makeFrame(); Diag d = m.diagnostics(); csvRow(d); writeFrame(); movieFrame();
   auto t0 = std::chrono::steady_clock::now(); long step0 = 0; auto tLast = t0;
   auto rowText = [&](const Diag& dd, double sps, const char* tail) {
     printf("  %10s  %7.3f  %6ld  %8.2f  %6.2f  %6.2f  %7.2f  %9.4f  %8.1f   %s", fmtTime(dd.t).c_str(), dd.dt, dd.step, dd.smax, dd.wmax, dd.wmin, dd.pmin, dd.zvmax, sps, tail);
   };
-  rowText(d, 0, "1\n");
-  double nextOut = tap, nextDiag = dDiag; int frame = 1;
+  rowText(d, 0, ""); printf("%s1%s%s\n", ui::green(), ui::rst(), ui::eol());
+  double nextOut = tap, nextDiag = dDiag, nextMovie = p.movie_frq; int frame = 1;
   signal(SIGINT, onSigint);
   while (m.t < tEnd - 1e-9 && !g_stop) {
-    m.dtLimit = std::min(nextOut, tEnd) - m.t;
+    m.dtLimit = std::min(std::min(nextOut, tEnd), mov ? nextMovie : 1e300) - m.t;   // land exactly on output times
     m.step();
     if (m.blown) {
-      printf("\n\n  ! The model became numerically unstable at t = %.1f s (winds blew up).\n", m.t);
+      printf("\n\n  %s The model became numerically unstable at t = %.1f s (winds blew up).\n", ui::bang(), m.t);
       printf("    Try a lower cfl, a smaller dtmax, more diffusion (larger kconst or kdiff6), or a coarser grid.\n");
       break;
     }
+    if (mov && (m.t >= nextMovie - 1e-6 || m.t >= tEnd - 1e-6)) { movieFrame(); while (nextMovie <= m.t + 1e-6) nextMovie += p.movie_frq; }
     const bool out = m.t >= nextOut - 1e-6 || m.t >= tEnd - 1e-6;
     if (out || m.t >= nextDiag - 1e-9) {
       m.makeFrame(); d = m.diagnostics(); csvRow(d);
@@ -364,26 +444,39 @@ static int run(const Params& p, const std::string& outDir) {
       if (out) {
         writeFrame(); frame++;
         while (nextOut <= m.t + 1e-6) nextOut += tap;
-        char tail[32]; snprintf(tail, sizeof tail, "%d\n", frame);
+        // pad to the width of the ETA text so the \r overwrite leaves no leftovers
+        char tail[64]; snprintf(tail, sizeof tail, "%s%-16d%s%s\n", ui::green(), frame, ui::rst(), ui::eol());
         printf("\r"); rowText(d, sps, tail);
       } else if (std::chrono::duration<double>(tn - tLast).count() > 0.25) {
         const double eta = m.t > 0 ? el * (tEnd - m.t) / m.t : 0;
-        char tail[48]; snprintf(tail, sizeof tail, "ETA %s   ", fmtTime(eta).c_str());
-        printf("\r"); rowText(d, sps, tail); fflush(stdout); tLast = tn;
+        const std::string tail = ui::bar(m.t / tEnd) + " " + std::to_string((int)(100 * m.t / tEnd)) + "%  ETA " + fmtTime(eta) + (ui::fancy() ? ui::eol() : "    ");
+        printf("\r"); rowText(d, sps, tail.c_str()); fflush(stdout); tLast = tn;
       }
     }
   }
   dsync();
   const double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   fclose(csv); const int recs = nc.records(); nc.close();
-  printf("\n  %s at t = %s after %ld steps (%.1f s of computing, %.1f steps/s).\n", g_stop ? "Stopped" : (m.blown ? "Ended" : "Finished"),
-         fmtTime(m.t).c_str(), m.nstep, el, el > 0 ? m.nstep / el : 0);
+  printf("\n  %s%s%s%s at t = %s after %ld steps (%.1f s of computing, %.1f steps/s).\n", ui::bold(), g_stop || m.blown ? ui::yellow() : ui::green(),
+         g_stop ? "Stopped" : (m.blown ? "Ended" : "Finished"), ui::rst(), fmtTime(m.t).c_str(), m.nstep, el, el > 0 ? m.nstep / el : 0);
   printf("  Wrote %d frames to %s\n", recs, ncName.c_str());
+  if (mov) {
+    printf("  Finishing the movie...\r"); fflush(stdout);
+    const int rc = closeMovie(mov);
+    printf("  %s %ld frames (%.1f s) to %s\n", rc == 0 ? "Wrote" : "ffmpeg reported a problem; wrote", movFrames, movFrames / 24.0, movName.c_str());
+    if (interactive) {
+      const std::string a = ask(ui::prompt("Keep the fog video? [Y/n]: "));
+      if (a == "n" || a == "N") { std::error_code e; std::filesystem::remove(movName, e); printf("  Video deleted.\n"); }
+    }
+  }
+  fr.release();
 #ifdef _WIN32
-  printf("\n  To see the fog: double-click %s_open_in_visit.bat\n", fileName(base).c_str());
-  printf("  (or in VisIt: Controls > Command..., Load %s_visit.py, Execute)\n", fileName(base).c_str());
+  ui::section("View it");
+  printf("  To see the fog: double-click %s%s_open_in_visit.bat%s\n", ui::bold(), base.c_str(), ui::rst());
+  printf("  (or in VisIt: Controls > Command..., Load %s_visit.py, Execute)\n", base.c_str());
 #else
-  printf("\n  To see the fog:  visit -s %s_visit.py\n", base.c_str());
+  ui::section("View it");
+  printf("  To see the fog:  %svisit -s %s_visit.py%s\n", ui::bold(), base.c_str(), ui::rst());
 #endif
   printf("  Slices: Add > Pseudocolor > zvort, then Operators > Slicing > Slice (normal Z = horizontal, X or Y = vertical).\n");
   m.release();
@@ -395,14 +488,19 @@ static void usage() {
   printf("  VL.exe                      interactive menu (pick a preset, change settings, run)\n");
   printf("  VL.exe --namelist [file]    run from a namelist file (default: namelist.input)\n");
   printf("  VL.exe --advanced [file]    same as --namelist\n");
-  printf("  Options:  --out DIR     write output files to DIR (default: current folder)\n");
+  printf("  Options:  --out DIR     folder for the run folders (default: output); each run gets its own folder in it\n");
   printf("            --device N    use GPU number N (default 0)\n");
   printf("            --help        this text\n\n");
   printf("If the namelist file does not exist, a commented template is written so you can edit it.\n");
 }
 
 int main(int argc, char** argv) {
-  std::string nml, outDir = "."; bool useNml = false; int device = 0;
+  std::string nml, outDir = "output"; bool useNml = false; int device = 0;
+  ui::init();
+  { std::error_code e; g_exeDir = std::filesystem::absolute(argv[0], e).parent_path().string(); }
+#ifdef SIGPIPE
+  signal(SIGPIPE, SIG_IGN);   // if ffmpeg quits, a failed write is reported instead of ending VL
+#endif
   for (int i = 1; i < argc; i++) {
     std::string a = argv[i];
     if (a == "--namelist" || a == "--advanced" || a == "-n") {
@@ -413,14 +511,11 @@ int main(int argc, char** argv) {
     else if (a == "--help" || a == "-h" || a == "/?") { usage(); return 0; }
     else { fprintf(stderr, "Unknown option '%s'\n\n", a.c_str()); usage(); return 1; }
   }
-  printf("\n  ======================================================================\n");
-  printf("   VortexLab 3D %s  -  simplified CM1-style vortex model\n", VL_VERSION);
   const DeviceInfo dev = setupDevice(device);
-  printf("   Running on: %s\n", dev.name.c_str());
-  printf("  ======================================================================\n");
+  ui::logo(VL_VERSION, VL_GPU ? "CUDA" : "CPU", dev.name, dev.ok);
   if (!dev.ok) {
-    fprintf(stderr, "\n  ! Cannot run: no NVIDIA GPU was found. Check that the NVIDIA driver is installed and\n"
-                    "    up to date (running nvidia-smi in a terminal should list your card).\n");
+    fprintf(stderr, "\n  %s Cannot run: no NVIDIA GPU was found. Check that the NVIDIA driver is installed and\n"
+                    "    up to date (running nvidia-smi in a terminal should list your card).\n", ui::bang());
     if (argc == 1) ask("\n  Press Enter to exit.");
     return 1;
   }
@@ -431,21 +526,21 @@ int main(int argc, char** argv) {
     if (!fileExists(nml)) {
       applyPreset(p, "tornado");
       if (writeNamelist(nml, p)) printf("\n  %s was not found, so a template was written there.\n  Edit it, then run:  VL.exe --namelist %s\n", nml.c_str(), nml.c_str());
-      else fprintf(stderr, "\n  ! %s not found and could not be created\n", nml.c_str());
+      else fprintf(stderr, "\n  %s %s not found and could not be created\n", ui::bang(), nml.c_str());
       return 1;
     }
     std::string err; std::vector<std::string> warn;
-    if (!readNamelist(nml, p, err, warn)) { fprintf(stderr, "\n  ! %s: %s\n", nml.c_str(), err.c_str()); return 1; }
+    if (!readNamelist(nml, p, err, warn)) { fprintf(stderr, "\n  %s %s: %s\n", ui::bang(), nml.c_str(), err.c_str()); return 1; }
     for (auto& w : warn) printf("  note (%s): %s\n", nml.c_str(), w.c_str());
-    printf("\n  Settings from %s (preset: %s)\n", nml.c_str(), p.preset.c_str());
+    ui::section("Settings from " + nml + "  (preset: " + p.preset + ")");
     printSummary(p, dev);
 #if VL_GPU
-    if (Model3D::deviceBytes(p) > 0.95 * dev.freeBytes) { fprintf(stderr, "  ! Not enough GPU memory for this grid. Lower nx, ny or nz.\n"); return 1; }
+    if (Model3D::deviceBytes(p) > 0.95 * dev.freeBytes) { fprintf(stderr, "  %s Not enough GPU memory for this grid. Lower nx, ny or nz.\n", ui::bang()); return 1; }
 #endif
-    return run(p, outDir);
+    return run(p, outDir, false);
   }
   if (!menu(p, dev)) return 0;
-  const int rc = run(p, outDir);
-  ask("\n  Press Enter to exit.");
+  const int rc = run(p, outDir, true);
+  ask("\n" + ui::prompt("Press Enter to exit."));
   return rc;
 }

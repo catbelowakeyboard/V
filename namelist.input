@@ -4,16 +4,16 @@
 ! Presets: tornado, multivortex, translate, spindown, thermal, custom
 
  &vortexlab
-  preset       = 'tornado',
+  preset       = 'custom',
 
  ! ---- Grid & domain ----
-  nx           = 128,           ! Grid points in x (power of 2)  (CM1: nx)
-  ny           = 128,           ! Grid points in y (power of 2)  (CM1: ny)
-  nz           = 64,            ! Grid points in height  (CM1: nz)
-  L            = 3,             ! Domain width in x (dy = dx, so y width = L*ny/nx) [km]  (CM1: nx*dx)
+  nx           = 300,           ! Grid points in x  (CM1: nx)
+  ny           = 300,           ! Grid points in y  (CM1: ny)
+  nz           = 100,           ! Grid points in height  (CM1: nz)
+  L            = 4,             ! Domain width in x (dy = dx, so y width = L*ny/nx) [km]  (CM1: nx*dx)
   edge         = 0.12,          ! Open sides: width of the edge zone where everything leaving is removed (fraction of domain width; 0 = wrap around)
   H            = 2,             ! Domain depth [km]  (CM1: nz*dz)
-  timax        = 20,            ! Run length [min]  (CM1: timax)
+  timax        = 60,            ! Run length [min]  (CM1: timax)
 
  ! ---- Numerics ----
   adv          = '5',           ! Advection scheme: 5 3 2 1  (CM1: hadvordrs/vadvordrs)
@@ -27,26 +27,27 @@
   cs           = 0.18,          ! Smagorinsky constant  (CM1: c_s)
   pr           = 1,             ! Turbulent Prandtl number  (CM1: Pr)
   bbc          = 'semi',        ! Lower boundary: free noslip semi  (CM1: bbc)
-  cd           = 0.01,          ! Surface drag coefficient (semi-slip)  (CM1: cnstcd)
+  cd           = 0.02,          ! Surface drag coefficient (semi-slip)  (CM1: cnstcd)
 
  ! ---- Environment ----
-  fcor         = 0.006,         ! Background rotation f = 2*Omega [1/s]  (CM1: fcor)
+  fcor         = 0,             ! Background rotation f = 2*Omega [1/s]  (CM1: fcor)
   n2           = 0,             ! Static stability N^2 [1/s2]  (CM1: isnd)
-  usfc         = 0,             ! Background x-wind at the ground [m/s]  (CM1: iwnd)
-  utop         = 0,             ! Background x-wind at the top [m/s]  (CM1: iwnd)
+  usfc         = 8,             ! Background x-wind at the ground [m/s]  (CM1: iwnd)
+  utop         = 8,             ! Background x-wind at the top [m/s]  (CM1: iwnd)
+  follow_domain = 'on',          ! Domain follows the storm: the grid moves with the mean background wind: off on  (CM1: imove)
   irdamp       = 'off',         ! Rayleigh damping layer: off on  (CM1: irdamp)
   zd           = 1.6,           ! Damping starts at height [km]  (CM1: zd)
   rdalpha      = 0.003,         ! Damping rate [1/s]  (CM1: rdalpha)
 
  ! ---- Updraft forcing (Fiedler-type) ----
-  forcing      = 'on',          ! Steady buoyancy forcing: off on
+  forcing      = 'off',         ! Steady buoyancy forcing: off on
   fB           = 0.5,           ! Peak buoyancy [m/s2]
   frad         = 0.4,           ! Forcing radius [km]
   fzc          = 1.2,           ! Forcing center height [km]
   fdep         = 1.6,           ! Forcing depth [km]
 
  ! ---- Initial vortex ----
-  vtype        = 'none',        ! Vortex profile: none rankine lamb  (CM1: iinit)
+  vtype        = 'lamb',        ! Vortex profile: none rankine lamb  (CM1: iinit)
   vmax         = 40,            ! Max tangential wind [m/s]
   rmax         = 0.3,           ! Radius of max wind [km]
 
@@ -62,12 +63,14 @@
   fog_mode     = 'patches',     ! Fog on the ground: layer patches
   fog_patches  = 8,             ! Number of fog patches at a time (patches mode)
   fog_patch_size = 0.2,           ! Typical patch radius (patches mode) [km]
-  fog_patch_life = 180,           ! Typical patch lifetime; unfed fog also burns off on this time scale (patches mode) [s]
+  fog_patch_life = 300,           ! Typical patch lifetime; unfed fog also burns off on this time scale (patches mode) [s]
   fog_depth    = 0.03,          ! Depth of the fog (at least the lowest grid level) [km]
   fog_time     = 60,            ! Time for the fog to build up where it forms (smaller = thicker) [s]
-  fog_top      = 1.2,           ! Lifted fog evaporates above this height (0 = never) [km]
+  fog_top      = 2,             ! Lifted fog evaporates above this height (0 = never) [km]
 
  ! ---- Output ----
-  tapfrq       = 30,            ! Output interval (saved 3D frames) [s]  (CM1: tapfrq)
-  output_vars  = 'all',         ! which 3D fields to write: all, or a list of fog zvort winterp wspd uinterp vinterp prspert thpert kmh
+  tapfrq       = 10,            ! Output interval (saved 3D frames) [s]  (CM1: tapfrq)
+  movie        = 'on',          ! Make an .mp4 of the fog as the run goes (needs ffmpeg): off on
+  movie_frq    = 120,           ! Movie frame interval (the movie plays 24 frames per second) [s]
+  output_vars  = ' fog zvort winterp wspd', ! which 3D fields to write: all, or a list of fog zvort winterp wspd uinterp vinterp prspert thpert kmh
  /

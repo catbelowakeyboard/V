@@ -8,3 +8,6 @@ VL.exe
 *.exp
 *.lib
 vortexlab_*
+cuda/
+dist/
+output/

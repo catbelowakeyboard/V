@@ -24,7 +24,7 @@ struct Params {
   // turbulence & surface
   double sgs = 0, kconst = 10, cs = 0.18, pr = 1, bbc = 2, cd = 0.01;
   // environment
-  double fcor = 0.006, n2 = 0, usfc = 0, utop = 0, irdamp = 0, zd = 1.6, rdalpha = 0.003;
+  double fcor = 0.006, n2 = 0, usfc = 0, utop = 0, follow_domain = 0, irdamp = 0, zd = 1.6, rdalpha = 0.003;
   // updraft forcing
   double forcing = 1, fB = 0.5, frad = 0.4, fzc = 1.2, fdep = 1.6;
   // initial vortex
@@ -36,11 +36,11 @@ struct Params {
   double fog_mode = 1, fog_patches = 8, fog_patch_size = 0.2, fog_patch_life = 180;
   double fog_depth = 0.03, fog_time = 60, fog_top = 1.2;
   // output
-  double tapfrq = 30;
-  std::string output_vars = "all";
+  double tapfrq = 30, movie = 1, movie_frq = 5;
+  std::string output_vars = "fog zvort winterp wspd";   // "all" writes every field (more than twice the size)
 };
 
-enum PType { P_REAL, P_INT, P_POW2, P_CHOICE };
+enum PType { P_REAL, P_INT, P_CHOICE };
 typedef double Params::*PPtr;
 struct ParamDef {
   const char* key; const char* group; const char* label; const char* cm1; const char* unit;
@@ -50,8 +50,8 @@ struct ParamDef {
 
 inline const std::vector<ParamDef>& paramDefs() {
   static const std::vector<ParamDef> d = {
-    { "nx", "Grid & domain", "Grid points in x (power of 2)", "nx", "", P_POW2, &Params::nx, 8, 2048, {} },
-    { "ny", "Grid & domain", "Grid points in y (power of 2)", "ny", "", P_POW2, &Params::ny, 8, 2048, {} },
+    { "nx", "Grid & domain", "Grid points in x", "nx", "", P_INT, &Params::nx, 8, 2048, {} },
+    { "ny", "Grid & domain", "Grid points in y", "ny", "", P_INT, &Params::ny, 8, 2048, {} },
     { "nz", "Grid & domain", "Grid points in height", "nz", "", P_INT, &Params::nz, 4, 1024, {} },
     { "L", "Grid & domain", "Domain width in x (dy = dx, so y width = L*ny/nx)", "nx*dx", "km", P_REAL, &Params::L, 0.1, 500, {} },
     { "edge", "Grid & domain", "Open sides: width of the edge zone where everything leaving is removed (fraction of domain width; 0 = wrap around)", "", "", P_REAL, &Params::edge, 0, 0.45, {} },
@@ -77,6 +77,8 @@ inline const std::vector<ParamDef>& paramDefs() {
     { "n2", "Environment", "Static stability N^2", "isnd", "1/s2", P_REAL, &Params::n2, 0, 0.01, {} },
     { "usfc", "Environment", "Background x-wind at the ground", "iwnd", "m/s", P_REAL, &Params::usfc, -100, 100, {} },
     { "utop", "Environment", "Background x-wind at the top", "iwnd", "m/s", P_REAL, &Params::utop, -100, 100, {} },
+    { "follow_domain", "Environment", "Domain follows the storm: the grid moves with the mean background wind", "imove", "", P_CHOICE, &Params::follow_domain, 0, 1,
+      { { "off", "Off: the domain stays put" }, { "on", "On: the domain moves at (usfc + utop) / 2 in x, so a vortex carried by the wind stays in view" } } },
     { "irdamp", "Environment", "Rayleigh damping layer", "irdamp", "", P_CHOICE, &Params::irdamp, 0, 1,
       { { "off", "Off (irdamp=0)" }, { "on", "On (irdamp=1)" } } },
     { "zd", "Environment", "Damping starts at height", "zd", "km", P_REAL, &Params::zd, 0, 50, {} },
@@ -111,6 +113,9 @@ inline const std::vector<ParamDef>& paramDefs() {
     { "fog_top", "Ground fog", "Lifted fog evaporates above this height (0 = never)", "", "km", P_REAL, &Params::fog_top, 0, 50, {} },
 
     { "tapfrq", "Output", "Output interval (saved 3D frames)", "tapfrq", "s", P_REAL, &Params::tapfrq, 0.001, 1e7, {} },
+    { "movie", "Output", "Make an .mp4 of the fog as the run goes (needs ffmpeg)", "", "", P_CHOICE, &Params::movie, 0, 1,
+      { { "off", "Off" }, { "on", "On" } } },
+    { "movie_frq", "Output", "Movie frame interval (the movie plays 24 frames per second)", "", "s", P_REAL, &Params::movie_frq, 0.01, 1e7, {} },
   };
   return d;
 }
@@ -138,7 +143,7 @@ inline bool applyPreset(Params& p, const std::string& name) {
   } else if (name == "multivortex") {
     b.fcor = 0.03; b.fB = 0.8; b.frad = 0.7; b.kconst = 4; b.pert = 1; b.timax = 15; b.tapfrq = 20;
   } else if (name == "translate") {
-    b.forcing = 0; b.fcor = 0; b.vtype = 2; b.vmax = 40; b.rmax = 0.3; b.L = 4; b.usfc = 8; b.utop = 8; b.cd = 0.02; b.timax = 10; b.tapfrq = 15;
+    b.forcing = 0; b.fcor = 0; b.vtype = 2; b.vmax = 40; b.rmax = 0.3; b.L = 4; b.usfc = 8; b.utop = 8; b.follow_domain = 1; b.cd = 0.02; b.timax = 10; b.tapfrq = 15;
   } else if (name == "spindown") {
     b.forcing = 0; b.fcor = 0; b.vtype = 2; b.vmax = 40; b.rmax = 0.3; b.L = 4; b.cd = 0.02; b.timax = 10; b.tapfrq = 15;
   } else if (name == "thermal") {
@@ -153,10 +158,9 @@ inline std::string fmtVal(const ParamDef& d, const Params& p) {
   const double v = p.*(d.ptr);
   char buf[64];
   if (d.type == P_CHOICE) { int i = (int)v; return (i >= 0 && i < (int)d.opts.size()) ? d.opts[i].first : "?"; }
-  if (d.type == P_INT || d.type == P_POW2) { snprintf(buf, sizeof buf, "%.0f", v); return buf; }
+  if (d.type == P_INT) { snprintf(buf, sizeof buf, "%.0f", v); return buf; }
   snprintf(buf, sizeof buf, "%g", v); return buf;
 }
-inline bool isPow2(double v) { long n = (long)v; return n > 0 && (double)n == v && (n & (n - 1)) == 0; }
 
 // Set a value from text. Returns an error message, or "" on success.
 inline std::string setParam(Params& p, const ParamDef& d, std::string val) {
@@ -171,7 +175,6 @@ inline std::string setParam(Params& p, const ParamDef& d, std::string val) {
   for (auto& c : v) if (c == 'd' || c == 'D') c = 'e';   // Fortran-style 1.0d-3
   const double x = strtod(v.c_str(), &end);
   if (v.empty() || (end && *end && *end != ' ')) return std::string(d.key) + ": '" + val + "' is not a number";
-  if (d.type == P_POW2 && !isPow2(x)) return std::string(d.key) + " must be a power of 2 (8, 16, 32, 64, 128, 256, 512, 1024, 2048): the FFT pressure solver needs it";
   if ((d.type == P_INT) && x != std::floor(x)) return std::string(d.key) + " must be a whole number";
   if (x < d.lo || x > d.hi) { char b[160]; snprintf(b, sizeof b, "%s must be between %g and %g", d.key, d.lo, d.hi); return b; }
   p.*(d.ptr) = x; return "";

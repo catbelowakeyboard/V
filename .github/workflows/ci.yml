@@ -1,0 +1,36 @@
+name: checks
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  cpu-run:
+    name: CPU build + short run
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build (CPU / OpenMP)
+        run: make cpu CXX=g++
+      - name: Run a short simulation
+        run: ./VL-cpu --namelist tests/smoke.input --out out/smoke
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check the NetCDF output
+        run: |
+          pip install --quiet netCDF4 numpy
+          # 1 min every 15 s = frames at 0, 15, 30, 45, 60 s
+          python tests/check_nc.py out/smoke/*/*.nc 5
+
+  gpu-compile:
+    name: CUDA build (compile only, no GPU on the runner)
+    runs-on: ubuntu-latest
+    container: nvidia/cuda:13.5.1-devel-ubuntu24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build with nvcc
+        run: nvcc -O3 -std=c++17 --extended-lambda -arch=sm_75 -o VL src/vl.cu -lcufft

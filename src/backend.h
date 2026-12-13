@@ -3,8 +3,11 @@
 // CPU cores with OpenMP (built with a normal C++ compiler).
 //
 //   pfor(n, LAMBDA(long i) { ... })        parallel loop over i = 0 .. n-1
-//   reduce(n, RMAX, LAMBDA(long i) { return ...; })   max / min / sum -> host
-//   level_sum(nz, nh, LAMBDA(int k, long q) { ... }, out)  per-level sums
+//   pfor3(nx, ny, nz, LAMBDA(int i, int j, int k, long idx) { ... })
+//                                          3D loop, idx = (k*ny + j)*nx + i (no index division)
+//   reduce(n, RMAX, LAMBDA(long i) { return ...; })   max / min / sum -> host, in the
+//                                          lambda's return type (float max, double sum)
+//   level_sum(nz, nh, LAMBDA(int k, long q) { ... }, out)  per-level sums (float, device)
 //
 // Lambdas must capture plain values and raw pointers only (never `this`).
 // ============================================================================
@@ -44,6 +47,17 @@ template <class F> void pfor(long n, F f) {
   k_pfor<<<(unsigned)g, B>>>(n, f);
   CUDA_CHECK(cudaGetLastError());
 }
+template <class F> __global__ void k_pfor3(int nx, int ny, int nz, F f) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x, j = blockIdx.y * blockDim.y + threadIdx.y;
+  if (i >= nx || j >= ny) return;
+  for (int k = blockIdx.z; k < nz; k += gridDim.z) f(i, j, k, ((long)k * ny + j) * nx + i);
+}
+template <class F> void pfor3(int nx, int ny, int nz, F f) {
+  if (nx <= 0 || ny <= 0 || nz <= 0) return;
+  const dim3 B(32, 8), G((unsigned)(nx + 31) / 32, (unsigned)(ny + 7) / 8, (unsigned)(nz < 65535 ? nz : 65535));
+  k_pfor3<<<G, B>>>(nx, ny, nz, f);
+  CUDA_CHECK(cudaGetLastError());
+}
 #else
 // -------------------------------------------------------------- OpenMP ----
 #define VL_GPU 0
@@ -56,61 +70,69 @@ template <class F> void pfor(long n, F f) {
   #pragma omp parallel for schedule(static)
   for (long i = 0; i < n; i++) f(i);
 }
+template <class F> void pfor3(int nx, int ny, int nz, F f) {
+  #pragma omp parallel for collapse(2) schedule(static)
+  for (int k = 0; k < nz; k++)
+    for (int j = 0; j < ny; j++) { const long r = ((long)k * ny + j) * nx; for (int i = 0; i < nx; i++) f(i, j, k, r + i); }
+}
 #endif
 
 // ---------------------------------------------------------- reductions ----
 enum { RMAX = 0, RMIN = 1, RSUM = 2 };
-HD inline double red_init(int op) { return op == RMAX ? -1e300 : op == RMIN ? 1e300 : 0.0; }
-HD inline double red_apply(int op, double a, double b) { return op == RMAX ? (a > b ? a : b) : op == RMIN ? (a < b ? a : b) : a + b; }
+// reductions run in the lambda's return type: float for max / min (fast on GPUs), double for sums
+template <class T> HD inline T red_init(int op) { return op == RMAX ? (T)-1e300 : op == RMIN ? (T)1e300 : (T)0; }   // +-inf for float
+template <class T> HD inline T red_apply(int op, T a, T b) { return op == RMAX ? (a > b ? a : b) : op == RMIN ? (a < b ? a : b) : a + b; }
 
 #if VL_GPU
-template <class F> __global__ void k_reduce(long n, int op, F f, double* out) {
-  __shared__ double sh[256];
-  double acc = red_init(op);
-  for (long i = blockIdx.x * (long)blockDim.x + threadIdx.x; i < n; i += (long)blockDim.x * gridDim.x) acc = red_apply(op, acc, (double)f(i));
+template <class T, class F> __global__ void k_reduce(long n, int op, F f, T* out) {
+  __shared__ T sh[256];
+  T acc = red_init<T>(op);
+  for (long i = blockIdx.x * (long)blockDim.x + threadIdx.x; i < n; i += (long)blockDim.x * gridDim.x) acc = red_apply<T>(op, acc, f(i));
   sh[threadIdx.x] = acc; __syncthreads();
-  for (int s = blockDim.x / 2; s > 0; s >>= 1) { if (threadIdx.x < s) sh[threadIdx.x] = red_apply(op, sh[threadIdx.x], sh[threadIdx.x + s]); __syncthreads(); }
+  for (int s = blockDim.x / 2; s > 0; s >>= 1) { if (threadIdx.x < s) sh[threadIdx.x] = red_apply<T>(op, sh[threadIdx.x], sh[threadIdx.x + s]); __syncthreads(); }
   if (threadIdx.x == 0) out[blockIdx.x] = sh[0];
 }
-inline double* reduce_buffer() { static double* b = nullptr; if (!b) CUDA_CHECK(cudaMalloc(&b, 1024 * sizeof(double))); return b; }
+inline void* reduce_buffer() { static void* b = nullptr; if (!b) CUDA_CHECK(cudaMalloc(&b, 1024 * sizeof(double))); return b; }
 template <class F> double reduce(long n, int op, F f) {
+  typedef decltype(f(0L)) T;
   const int B = 256; long g = (n + B - 1) / B; if (g > 1024) g = 1024; if (g < 1) g = 1;
-  double* buf = reduce_buffer();
-  k_reduce<<<(unsigned)g, B>>>(n, op, f, buf);
+  T* buf = (T*)reduce_buffer();
+  k_reduce<T><<<(unsigned)g, B>>>(n, op, f, buf);
   CUDA_CHECK(cudaGetLastError());
-  double h[1024]; CUDA_CHECK(cudaMemcpy(h, buf, g * sizeof(double), cudaMemcpyDeviceToHost));
-  double r = red_init(op); for (long i = 0; i < g; i++) r = red_apply(op, r, h[i]);
-  return r;
+  T h[1024]; CUDA_CHECK(cudaMemcpy(h, buf, g * sizeof(T), cudaMemcpyDeviceToHost));
+  T r = red_init<T>(op); for (long i = 0; i < g; i++) r = red_apply<T>(op, r, h[i]);
+  return (double)r;
 }
 // one block per level k: out[k] = sum over q < nh of f(k, q)   (out is device memory)
-template <class F> __global__ void k_levsum(long nh, F f, double* out) {
-  __shared__ double sh[256];
-  const int k = blockIdx.x; double acc = 0;
-  for (long q = threadIdx.x; q < nh; q += blockDim.x) acc += (double)f(k, q);
+template <class F> __global__ void k_levsum(long nh, F f, float* out) {
+  __shared__ float sh[256];
+  const int k = blockIdx.x; float acc = 0;
+  for (long q = threadIdx.x; q < nh; q += blockDim.x) acc += (float)f(k, q);
   sh[threadIdx.x] = acc; __syncthreads();
   for (int s = blockDim.x / 2; s > 0; s >>= 1) { if (threadIdx.x < s) sh[threadIdx.x] += sh[threadIdx.x + s]; __syncthreads(); }
   if (threadIdx.x == 0) out[k] = sh[0];
 }
-template <class F> void level_sum(int nz, long nh, F f, double* out) {
+template <class F> void level_sum(int nz, long nh, F f, float* out) {
   k_levsum<<<nz, 256>>>(nh, f, out);
   CUDA_CHECK(cudaGetLastError());
 }
 #else
 template <class F> double reduce(long n, int op, F f) {
-  double r = red_init(op);
+  typedef decltype(f(0L)) T;
+  T r = red_init<T>(op);
   #pragma omp parallel
   {
-    double acc = red_init(op);
+    T acc = red_init<T>(op);
     #pragma omp for schedule(static) nowait
-    for (long i = 0; i < n; i++) acc = red_apply(op, acc, (double)f(i));
+    for (long i = 0; i < n; i++) acc = red_apply<T>(op, acc, f(i));
     #pragma omp critical
-    r = red_apply(op, r, acc);
+    r = red_apply<T>(op, r, acc);
   }
-  return r;
+  return (double)r;
 }
-template <class F> void level_sum(int nz, long nh, F f, double* out) {
+template <class F> void level_sum(int nz, long nh, F f, float* out) {
   #pragma omp parallel for schedule(static)
-  for (int k = 0; k < nz; k++) { double acc = 0; for (long q = 0; q < nh; q++) acc += (double)f(k, q); out[k] = acc; }
+  for (int k = 0; k < nz; k++) { double acc = 0; for (long q = 0; q < nh; q++) acc += (double)f(k, q); out[k] = (float)acc; }
 }
 #endif
 
