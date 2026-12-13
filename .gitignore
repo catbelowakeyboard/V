@@ -1,3 +1,10 @@
 node_modules/
 *.nc
 __pycache__/
+VL
+VL-cpu
+VL.exe
+*.dll
+*.exp
+*.lib
+vortexlab_*

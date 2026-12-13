@@ -1,0 +1,451 @@
+// ============================================================================
+// VortexLab 3D (VL) - a simplified CM1-style vortex model for the terminal.
+//
+//   VL.exe                      interactive menu: pick a preset, change settings, run
+//   VL.exe --namelist [file]    run from a namelist file (default namelist.input)
+//   VL.exe --advanced [file]    same as --namelist
+//   VL.exe --help
+//
+// Output: a 3D NetCDF file (time, z, y, x) for VisIt / ParaView / Python, a CSV
+// time series, and a copy of the settings as a namelist file.
+//
+// Build (GPU):  nvcc -O3 -std=c++17 --extended-lambda -o VL.exe src/vl.cu -lcufft
+// Build (CPU):  g++ -O3 -std=c++17 -fopenmp -x c++ src/vl.cu -o VL
+// ============================================================================
+#include "backend.h"
+#include "params.h"
+#include "model.h"
+#include "ncwriter.h"
+#include <csignal>
+#include <chrono>
+#include <ctime>
+#include <iostream>
+#include <string>
+
+static const char* VL_VERSION = "1.0";
+static volatile sig_atomic_t g_stop = 0;
+static void onSigint(int) { g_stop = 1; }
+
+// ----------------------------------------------------------------- helpers ----
+static std::string trim(std::string s) {
+  size_t a = s.find_first_not_of(" \t\r\n"); if (a == std::string::npos) return "";
+  size_t b = s.find_last_not_of(" \t\r\n"); return s.substr(a, b - a + 1);
+}
+static std::string ask(const std::string& prompt) {
+  std::cout << prompt << std::flush; std::string s;
+  if (!std::getline(std::cin, s)) { std::cout << "\n"; exit(0); }
+  return trim(s);
+}
+static std::string fmtMB(double bytes) { char b[32]; if (bytes >= 1e9) snprintf(b, sizeof b, "%.2f GB", bytes / 1e9); else snprintf(b, sizeof b, "%.1f MB", bytes / 1e6); return b; }
+static std::string fmtTime(double s) { char b[32]; int m = (int)(s / 60); snprintf(b, sizeof b, "%d:%04.1f", m, s - 60 * m); return b; }
+static std::string withCommas(long v) { std::string s = std::to_string(v); for (int i = (int)s.size() - 3; i > 0; i -= 3) s.insert(i, ","); return s; }
+static bool fileExists(const std::string& f) { FILE* x = fopen(f.c_str(), "r"); if (x) { fclose(x); return true; } return false; }
+static std::string joinPath(const std::string& dir, const std::string& f) {
+  if (dir.empty() || dir == ".") return f;
+  const char last = dir.back(); return (last == '/' || last == '\\') ? dir + f : dir + "/" + f;
+}
+
+// ------------------------------------------------------------------ device ----
+struct DeviceInfo { std::string name; double freeBytes = 0, totalBytes = 0; bool ok = true; };
+static DeviceInfo setupDevice(int dev) {
+  DeviceInfo d;
+#if VL_GPU
+  int count = 0;
+  if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0) {
+    d.ok = false;
+    d.name = "no NVIDIA GPU found";
+    return d;
+  }
+  if (dev < 0 || dev >= count) dev = 0;
+  CUDA_CHECK(cudaSetDevice(dev));
+  cudaDeviceProp pr; CUDA_CHECK(cudaGetDeviceProperties(&pr, dev));
+  size_t fr = 0, tot = 0; CUDA_CHECK(cudaMemGetInfo(&fr, &tot));
+  char b[512]; snprintf(b, sizeof b, "GPU %d: %s (%.1f GB, compute %d.%d)", dev, pr.name, tot / 1e9, pr.major, pr.minor);
+  d.name = b; d.freeBytes = (double)fr; d.totalBytes = (double)tot;
+#else
+  (void)dev;
+  int th = 1;
+#ifdef _OPENMP
+  th = omp_get_max_threads();
+#endif
+  d.name = "CPU, " + std::to_string(th) + " thread" + (th > 1 ? "s" : "") + " (OpenMP build, no GPU)";
+  d.freeBytes = 0;
+#endif
+  return d;
+}
+
+// ------------------------------------------------------------ settings view ----
+static void printSummary(const Params& p, const DeviceInfo& dev) {
+  const GridInfo g = gridInfo(p);
+  std::string e; const int nv = (int)parseOutVars(p.output_vars, e).size();
+  const double frames = floor(p.timax * 60 / p.tapfrq + 1e-9) + 1 + (fmod(p.timax * 60, p.tapfrq) > 1e-6 ? 1 : 0);
+  printf("  Grid %d x %d x %d = %s cells; dx = dy = %.1f m, dz = %.1f m; domain %.2f x %.2f x %.2f km\n",
+         (int)p.nx, (int)p.ny, (int)p.nz, withCommas(g.cells).c_str(), g.dx, g.dz, p.L, g.ly, p.H);
+  const double need = Model3D::deviceBytes(p);
+#if VL_GPU
+  printf("  Needs about %s of GPU memory (%s free)%s\n", fmtMB(need).c_str(), fmtMB(dev.freeBytes).c_str(),
+         need > 0.95 * dev.freeBytes ? "  <-- TOO LARGE: lower nx, ny or nz" : "");
+#else
+  (void)dev; printf("  Needs about %s of memory\n", fmtMB(need).c_str());
+#endif
+  printf("  Output: %d variable%s x %.0f frames (every %g s) = about %s of NetCDF\n", nv, nv == 1 ? "" : "s", frames, p.tapfrq,
+         fmtMB(nv * g.cells * 4.0 * frames).c_str());
+}
+
+static void printSettings(const Params& p) {
+  printf("\n  Settings (preset: %s)\n", p.preset.c_str());
+  const char* group = ""; int i = 0;
+  for (auto& d : paramDefs()) {
+    i++;
+    if (strcmp(group, d.group) != 0) { group = d.group; printf("   %s\n", group); }
+    std::string v = fmtVal(d, p); if (*d.unit) v += std::string(" ") + d.unit;
+    printf("   %3d  %-8s = %-14s %s\n", i, d.key, v.c_str(), d.label);
+  }
+  printf("   %3d  %-8s = %-14s %s\n", i + 1, "output_vars", p.output_vars.c_str(), "3D fields to write (all, or a list)");
+}
+
+static bool editSetting(Params& p, int num) {
+  const auto& defs = paramDefs();
+  if (num == (int)defs.size() + 1) {
+    printf("    Variables: fog zvort winterp wspd uinterp vinterp prspert thpert kmh  (or: all)\n");
+    std::string v = ask("    output_vars [" + p.output_vars + "]: "); if (v.empty()) return true;
+    std::string e; parseOutVars(v, e); if (!e.empty()) { printf("    ! %s\n", e.c_str()); return false; }
+    p.output_vars = v; p.preset = "custom"; return true;
+  }
+  if (num < 1 || num > (int)defs.size()) { printf("    ! No setting number %d\n", num); return false; }
+  const ParamDef& d = defs[num - 1];
+  std::string v;
+  if (d.type == P_CHOICE) {
+    for (size_t k = 0; k < d.opts.size(); k++) printf("      %zu  %-8s %s\n", k + 1, d.opts[k].first.c_str(), d.opts[k].second.c_str());
+    v = ask(std::string("    ") + d.key + " [" + fmtVal(d, p) + "]: "); if (v.empty()) return true;
+    char* end; long k = strtol(v.c_str(), &end, 10);
+    if (*end == 0 && k >= 1 && k <= (long)d.opts.size()) v = d.opts[k - 1].first;
+  } else {
+    char hint[160];
+    if (d.type == P_POW2) snprintf(hint, sizeof hint, "power of 2, %g-%g", d.lo, d.hi); else snprintf(hint, sizeof hint, "%g-%g", d.lo, d.hi);
+    v = ask(std::string("    ") + d.key + " (" + d.label + (*d.unit ? std::string(", ") + d.unit : "") + "; " + hint + ") [" + fmtVal(d, p) + "]: ");
+    if (v.empty()) return true;
+  }
+  const std::string e = setParam(p, d, v);
+  if (!e.empty()) { printf("    ! %s\n", e.c_str()); return false; }
+  p.preset = "custom"; return true;
+}
+
+// Interactive menu. Returns true to run with the chosen settings.
+static bool menu(Params& p, const DeviceInfo& dev) {
+  printf("\n  Pick a starting point:\n");
+  const auto& pl = presetList();
+  for (size_t i = 0; i < pl.size(); i++) printf("   %zu  %s\n", i + 1, pl[i].label);
+  printf("   %zu  Load settings from a namelist file\n", pl.size() + 1);
+  printf("   q  Quit\n");
+  for (;;) {
+    std::string c = ask("  Choice [1]: ");
+    if (c == "q" || c == "Q") return false;
+    if (c.empty()) c = "1";
+    char* end; long k = strtol(c.c_str(), &end, 10);
+    if (*end == 0 && k >= 1 && k <= (long)pl.size()) { applyPreset(p, pl[k - 1].key); break; }
+    if (*end == 0 && k == (long)pl.size() + 1) {
+      std::string f = ask("  Namelist file [namelist.input]: "); if (f.empty()) f = "namelist.input";
+      std::string err; std::vector<std::string> warn; Params q;
+      if (!readNamelist(f, q, err, warn)) { printf("  ! %s\n", err.c_str()); continue; }
+      for (auto& w : warn) printf("  note: %s\n", w.c_str());
+      p = q; break;
+    }
+    printf("  ! Type a number from the list, or q\n");
+  }
+  for (;;) {
+    printSettings(p);
+    printf("\n"); printSummary(p, dev);
+    printf("\n  Type a setting number to change it, or:  r = run   s = save as namelist.input   p = other preset   q = quit\n");
+    std::string c = ask("  > ");
+    if (c.empty()) continue;
+    if (c == "q" || c == "Q") return false;
+    if (c == "r" || c == "R") {
+#if VL_GPU
+      if (Model3D::deviceBytes(p) > 0.95 * dev.freeBytes) { printf("  ! Not enough GPU memory for this grid. Lower nx, ny or nz.\n"); continue; }
+#endif
+      return true;
+    }
+    if (c == "s" || c == "S") {
+      std::string f = ask("  File name [namelist.input]: "); if (f.empty()) f = "namelist.input";
+      if (fileExists(f)) { std::string y = ask("  " + f + " exists. Overwrite? [y/N]: "); if (y != "y" && y != "Y") continue; }
+      if (writeNamelist(f, p)) printf("  Saved %s. Run it later with:  VL.exe --namelist %s\n", f.c_str(), f.c_str());
+      else printf("  ! Could not write %s\n", f.c_str());
+      continue;
+    }
+    if (c == "p" || c == "P") return menu(p, dev);
+    char* end; long k = strtol(c.c_str(), &end, 10);
+    if (*end == 0) editSetting(p, (int)k); else printf("  ! Type a setting number, r, s, p or q\n");
+  }
+}
+
+// ------------------------------------------------------------ VisIt setup ----
+// A VisIt Python script that opens the file and shows the fog as a volume render,
+// plus (on Windows) a .bat that finds VisIt and runs it.
+static std::string absPath(const std::string& path) {
+#ifdef _WIN32
+  char buf[4096]; if (_fullpath(buf, path.c_str(), sizeof buf)) { std::string r = buf; for (auto& c : r) if (c == '\\') c = '/'; return r; }
+#else
+  char* r = realpath(path.c_str(), nullptr); if (r) { std::string s(r); free(r); return s; }
+#endif
+  return path;
+}
+static std::string fileName(const std::string& path) { size_t k = path.find_last_of("/\\"); return k == std::string::npos ? path : path.substr(k + 1); }
+static void writeVisitFiles(const std::string& base, const std::string& ncName, const Params& p, bool hasFog) {
+  const std::string py = base + "_visit.py";
+  FILE* f = fopen(py.c_str(), "w"); if (!f) return;
+  const double cx = p.L * 500, cy = p.L * p.ny / p.nx * 500;
+  fprintf(f,
+"# VortexLab: show the ground fog in VisIt as a volume render.\n"
+"# Easiest: double-click the matching _open_in_visit.bat (Windows).\n"
+"# Or start VisIt with:   visit -s \"%s\"\n"
+"# Or in VisIt: Controls > Command..., click Load, pick this file, then Execute.\n"
+"import os\n"
+"here = os.path.dirname(os.path.abspath(__file__)) if '__file__' in globals() else os.getcwd()\n"
+"db = os.path.join(here, \"%s\")\n"
+"if not os.path.exists(db): db = \"%s\"\n"
+"OpenDatabase(db)\n"
+"DeleteAllPlots()\n"
+"var = \"%s\"\n"
+"AddPlot(\"Volume\", var)\n"
+"v = VolumeAttributes()\n"
+"def tryset(fn):\n"
+"    try: fn()\n"
+"    except Exception as e: print('VortexLab script: skipped one volume setting (%%s)' %% e)\n"
+"tryset(lambda: setattr(v, 'rendererType', v.RayCasting))\n"
+"tryset(lambda: setattr(v, 'lightingFlag', 1))\n"
+"tryset(lambda: setattr(v, 'legendFlag', 0))\n"
+"tryset(lambda: setattr(v, 'useColorVarMin', 1)); tryset(lambda: setattr(v, 'colorVarMin', 0.0))\n"
+"tryset(lambda: setattr(v, 'useColorVarMax', 1)); tryset(lambda: setattr(v, 'colorVarMax', 1.0))\n"
+"tryset(lambda: setattr(v, 'samplesPerRay', 400))\n"
+"tryset(lambda: setattr(v, 'opacityAttenuation', 0.6))\n"
+"# fog colors: blue-gray where thin, white where thick\n"
+"def colors():\n"
+"    cl = ColorControlPointList()\n"
+"    for pos, rgb in ((0.0, (90, 100, 120)), (0.35, (170, 178, 190)), (1.0, (250, 250, 252))):\n"
+"        c = ColorControlPoint(); c.position = pos; c.colors = rgb + (255,); cl.AddControlPoints(c)\n"
+"    v.colorControlPoints = cl\n"
+"tryset(colors)\n"
+"# opacity: clear air is invisible, thin fog is a soft haze, thick fog is dense\n"
+"def opacity():\n"
+"    v.opacityMode = v.FreeformMode\n"
+"    for i in range(256):\n"
+"        x = i / 255.0\n"
+"        v.SetFreeformOpacity(i, int(255 * (0 if x < 0.03 else min(1.0, ((x - 0.03) / 0.97) ** 1.4))))\n"
+"tryset(opacity)\n"
+"SetPlotOptions(v)\n"
+"# dark sky background, no clutter\n"
+"a = AnnotationAttributes()\n"
+"tryset(lambda: setattr(a, 'backgroundMode', a.Gradient))\n"
+"tryset(lambda: setattr(a, 'gradientBackgroundStyle', a.TopToBottom))\n"
+"tryset(lambda: setattr(a, 'gradientColor1', (32, 38, 52, 255)))\n"
+"tryset(lambda: setattr(a, 'gradientColor2', (8, 9, 12, 255)))\n"
+"tryset(lambda: setattr(a, 'foregroundColor', (220, 220, 220, 255)))\n"
+"tryset(lambda: setattr(a.axes3D, 'visible', 0))\n"
+"tryset(lambda: setattr(a.axes3D, 'bboxFlag', 0))\n"
+"tryset(lambda: setattr(a, 'userInfoFlag', 0))\n"
+"tryset(lambda: setattr(a, 'databaseInfoFlag', 1))\n"
+"tryset(lambda: setattr(a, 'triadFlag', 0))\n"
+"SetAnnotationAttributes(a)\n"
+"DrawPlots()\n"
+"# camera: a little above the ground, looking at the vortex\n"
+"view = GetView3D()\n"
+"view.viewNormal = (-0.55, -0.75, 0.36)\n"
+"view.viewUp = (0, 0, 1)\n"
+"view.focus = (%g, %g, %g)\n"
+"view.imageZoom = 1.25\n"
+"SetView3D(view)\n"
+"SetTimeSliderState(TimeSliderGetNStates() - 1)\n"
+"print('VortexLab: fog volume ready. Use the time slider (or Play) to animate.')\n",
+    py.c_str(), fileName(ncName).c_str(), absPath(ncName).c_str(), hasFog ? "fog" : "zvort", cx, cy, std::min(p.H, 2.0) * 300);
+  fclose(f);
+#ifdef _WIN32
+  const std::string bat = base + "_open_in_visit.bat";
+  FILE* b = fopen(bat.c_str(), "w"); if (!b) return;
+  fprintf(b,
+"@echo off\r\n"
+"rem Opens this VortexLab run in VisIt with the fog volume render.\r\n"
+"set VISIT=\r\n"
+"for /d %%%%D in (\"%%ProgramFiles%%\\LLNL\\VisIt*\") do if exist \"%%%%D\\visit.exe\" set \"VISIT=%%%%D\\visit.exe\"\r\n"
+"if not defined VISIT for /d %%%%D in (\"%%LOCALAPPDATA%%\\Programs\\LLNL\\VisIt*\") do if exist \"%%%%D\\visit.exe\" set \"VISIT=%%%%D\\visit.exe\"\r\n"
+"if not defined VISIT (\r\n"
+"  echo Could not find VisIt in \"%%ProgramFiles%%\\LLNL\". Start VisIt yourself, then use\r\n"
+"  echo Controls ^> Command..., Load \"%s\", and Execute.\r\n"
+"  pause\r\n"
+"  exit /b 1\r\n"
+")\r\n"
+"cd /d \"%%~dp0\"\r\n"
+"start \"\" \"%%VISIT%%\" -s \"%%~dp0%s\"\r\n",
+    fileName(py).c_str(), fileName(py).c_str());
+  fclose(b);
+#endif
+}
+
+// ---------------------------------------------------------------------- run ----
+static int run(const Params& p, const std::string& outDir) {
+  std::string err; const std::vector<int> vars = parseOutVars(p.output_vars, err);
+  if (!err.empty()) { fprintf(stderr, "  ! %s\n", err.c_str()); return 1; }
+
+  // output file names
+  char stampb[32]; time_t now = time(nullptr); strftime(stampb, sizeof stampb, "%Y%m%d_%H%M%S", localtime(&now));
+  const std::string base = joinPath(outDir, "vortexlab_" + p.preset + "_" + stampb);
+  const std::string ncName = base + ".nc", csvName = base + "_timeseries.csv", nmlName = base + "_namelist.input";
+
+  printf("\n  Setting up the model...\n");
+  Model3D m; m.init(p);
+  const int NX = m.NX, NY = m.NY, NZ = m.NZ; const long n = m.n;
+
+  // NetCDF file
+  std::vector<float> xs(NX), ys(NY), zs(NZ);
+  for (int i = 0; i < NX; i++) xs[i] = (float)((i + 0.5) * m.dx);
+  for (int j = 0; j < NY; j++) ys[j] = (float)((j + 0.5) * m.dx);
+  for (int k = 0; k < NZ; k++) zs[k] = (float)((k + 0.5) * m.dz);
+  std::vector<NcWriter::Att> g = {
+    { "Conventions", true, "CF-1.6", 0 }, { "title", true, "VortexLab 3D output", 0 },
+    { "source", true, std::string("VortexLab ") + VL_VERSION + ": simplified CM1-style 3D Boussinesq vortex model (" + (VL_GPU ? "CUDA" : "CPU") + " build)", 0 },
+    { "history", true, std::string("Created ") + stampb, 0 }, { "param_preset", true, p.preset, 0 }, { "param_output_vars", true, p.output_vars, 0 },
+  };
+  for (auto& d : paramDefs()) {
+    if (d.type == P_CHOICE) g.push_back({ std::string("param_") + d.key, true, fmtVal(d, p), 0 });
+    else g.push_back({ std::string("param_") + d.key, false, "", p.*(d.ptr) });
+  }
+  std::vector<NcWriter::Var3> v3;
+  for (int vi : vars) { auto& o = outVars()[vi]; v3.push_back({ o.nc, { { "units", true, o.units, 0 }, { "long_name", true, o.longname, 0 } } }); }
+  NcWriter nc;
+  if (!nc.open(ncName, NX, NY, NZ, xs, ys, zs, g, v3)) { fprintf(stderr, "  ! Cannot create %s\n", ncName.c_str()); return 1; }
+  FILE* csv = fopen(csvName.c_str(), "w");
+  if (!csv) { fprintf(stderr, "  ! Cannot create %s\n", csvName.c_str()); return 1; }
+  fprintf(csv, "time_s,dt_s,step,max_wind_sfc_ms,max_wind_ms,max_zeta_sfc_s-1,max_zeta_s-1,min_pprime_hPa,max_w_ms,min_w_ms,mean_ke_m2s-2,center_x_km,center_y_km\n");
+  writeNamelist(nmlName, p);
+  bool hasFog = false; for (int vi : vars) if (std::string(outVars()[vi].nc) == "fog") hasFog = true;
+  writeVisitFiles(base, ncName, p, hasFog);
+
+  std::vector<float> host(n);
+  auto writeFrame = [&]() {
+    nc.beginRecord(m.t);
+    for (int vi : vars) { to_host(host.data(), m.fbuf + (long)vi * n, n); nc.writeField(host.data()); }
+    nc.endRecord();
+  };
+  auto csvRow = [&](const Diag& d) {
+    fprintf(csv, "%.4f,%.5f,%ld,%.5g,%.5g,%.5g,%.5g,%.5g,%.5g,%.5g,%.5g,%.5g,%.5g\n", d.t, d.dt, d.step, d.sfcmax, d.smax, d.zvsfc, d.zvmax,
+            d.pmin, d.wmax, d.wmin, d.ke, d.cx / 1000, d.cy / 1000);
+    fflush(csv);
+  };
+
+  const double tEnd = p.timax * 60, tap = p.tapfrq, dDiag = tap / 8;
+  printf("  Writing %s\n          %s\n          %s\n", ncName.c_str(), csvName.c_str(), nmlName.c_str());
+  printf("  Press Ctrl+C to stop early (the files stay valid).\n\n");
+  printf("   time (m:s)   dt (s)    step  max wind   max w   min w   min p'   max zeta   steps/s   frame\n");
+  printf("                                   (m/s)   (m/s)   (m/s)    (hPa)      (1/s)\n");
+
+  m.makeFrame(); Diag d = m.diagnostics(); csvRow(d); writeFrame();
+  auto t0 = std::chrono::steady_clock::now(); long step0 = 0; auto tLast = t0;
+  auto rowText = [&](const Diag& dd, double sps, const char* tail) {
+    printf("  %10s  %7.3f  %6ld  %8.2f  %6.2f  %6.2f  %7.2f  %9.4f  %8.1f   %s", fmtTime(dd.t).c_str(), dd.dt, dd.step, dd.smax, dd.wmax, dd.wmin, dd.pmin, dd.zvmax, sps, tail);
+  };
+  rowText(d, 0, "1\n");
+  double nextOut = tap, nextDiag = dDiag; int frame = 1;
+  signal(SIGINT, onSigint);
+  while (m.t < tEnd - 1e-9 && !g_stop) {
+    m.dtLimit = std::min(nextOut, tEnd) - m.t;
+    m.step();
+    if (m.blown) {
+      printf("\n\n  ! The model became numerically unstable at t = %.1f s (winds blew up).\n", m.t);
+      printf("    Try a lower cfl, a smaller dtmax, more diffusion (larger kconst or kdiff6), or a coarser grid.\n");
+      break;
+    }
+    const bool out = m.t >= nextOut - 1e-6 || m.t >= tEnd - 1e-6;
+    if (out || m.t >= nextDiag - 1e-9) {
+      m.makeFrame(); d = m.diagnostics(); csvRow(d);
+      nextDiag = m.t + dDiag;
+      auto tn = std::chrono::steady_clock::now();
+      const double el = std::chrono::duration<double>(tn - t0).count();
+      const double sps = el > 0 ? (m.nstep - step0) / el : 0;
+      if (out) {
+        writeFrame(); frame++;
+        while (nextOut <= m.t + 1e-6) nextOut += tap;
+        char tail[32]; snprintf(tail, sizeof tail, "%d\n", frame);
+        printf("\r"); rowText(d, sps, tail);
+      } else if (std::chrono::duration<double>(tn - tLast).count() > 0.25) {
+        const double eta = m.t > 0 ? el * (tEnd - m.t) / m.t : 0;
+        char tail[48]; snprintf(tail, sizeof tail, "ETA %s   ", fmtTime(eta).c_str());
+        printf("\r"); rowText(d, sps, tail); fflush(stdout); tLast = tn;
+      }
+    }
+  }
+  dsync();
+  const double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  fclose(csv); const int recs = nc.records(); nc.close();
+  printf("\n  %s at t = %s after %ld steps (%.1f s of computing, %.1f steps/s).\n", g_stop ? "Stopped" : (m.blown ? "Ended" : "Finished"),
+         fmtTime(m.t).c_str(), m.nstep, el, el > 0 ? m.nstep / el : 0);
+  printf("  Wrote %d frames to %s\n", recs, ncName.c_str());
+#ifdef _WIN32
+  printf("\n  To see the fog: double-click %s_open_in_visit.bat\n", fileName(base).c_str());
+  printf("  (or in VisIt: Controls > Command..., Load %s_visit.py, Execute)\n", fileName(base).c_str());
+#else
+  printf("\n  To see the fog:  visit -s %s_visit.py\n", base.c_str());
+#endif
+  printf("  Slices: Add > Pseudocolor > zvort, then Operators > Slicing > Slice (normal Z = horizontal, X or Y = vertical).\n");
+  m.release();
+  return m.blown ? 2 : 0;
+}
+
+static void usage() {
+  printf("VortexLab 3D %s - simplified CM1-style vortex model (%s build)\n\n", VL_VERSION, VL_GPU ? "CUDA" : "CPU/OpenMP");
+  printf("  VL.exe                      interactive menu (pick a preset, change settings, run)\n");
+  printf("  VL.exe --namelist [file]    run from a namelist file (default: namelist.input)\n");
+  printf("  VL.exe --advanced [file]    same as --namelist\n");
+  printf("  Options:  --out DIR     write output files to DIR (default: current folder)\n");
+  printf("            --device N    use GPU number N (default 0)\n");
+  printf("            --help        this text\n\n");
+  printf("If the namelist file does not exist, a commented template is written so you can edit it.\n");
+}
+
+int main(int argc, char** argv) {
+  std::string nml, outDir = "."; bool useNml = false; int device = 0;
+  for (int i = 1; i < argc; i++) {
+    std::string a = argv[i];
+    if (a == "--namelist" || a == "--advanced" || a == "-n") {
+      useNml = true;
+      if (i + 1 < argc && argv[i + 1][0] != '-') nml = argv[++i];
+    } else if (a == "--out" && i + 1 < argc) outDir = argv[++i];
+    else if (a == "--device" && i + 1 < argc) device = atoi(argv[++i]);
+    else if (a == "--help" || a == "-h" || a == "/?") { usage(); return 0; }
+    else { fprintf(stderr, "Unknown option '%s'\n\n", a.c_str()); usage(); return 1; }
+  }
+  printf("\n  ======================================================================\n");
+  printf("   VortexLab 3D %s  -  simplified CM1-style vortex model\n", VL_VERSION);
+  const DeviceInfo dev = setupDevice(device);
+  printf("   Running on: %s\n", dev.name.c_str());
+  printf("  ======================================================================\n");
+  if (!dev.ok) {
+    fprintf(stderr, "\n  ! Cannot run: no NVIDIA GPU was found. Check that the NVIDIA driver is installed and\n"
+                    "    up to date (running nvidia-smi in a terminal should list your card).\n");
+    if (argc == 1) ask("\n  Press Enter to exit.");
+    return 1;
+  }
+
+  Params p;
+  if (useNml) {
+    if (nml.empty()) nml = fileExists("namelist.input") ? "namelist.input" : fileExists("namelist.inputs") ? "namelist.inputs" : "namelist.input";
+    if (!fileExists(nml)) {
+      applyPreset(p, "tornado");
+      if (writeNamelist(nml, p)) printf("\n  %s was not found, so a template was written there.\n  Edit it, then run:  VL.exe --namelist %s\n", nml.c_str(), nml.c_str());
+      else fprintf(stderr, "\n  ! %s not found and could not be created\n", nml.c_str());
+      return 1;
+    }
+    std::string err; std::vector<std::string> warn;
+    if (!readNamelist(nml, p, err, warn)) { fprintf(stderr, "\n  ! %s: %s\n", nml.c_str(), err.c_str()); return 1; }
+    for (auto& w : warn) printf("  note (%s): %s\n", nml.c_str(), w.c_str());
+    printf("\n  Settings from %s (preset: %s)\n", nml.c_str(), p.preset.c_str());
+    printSummary(p, dev);
+#if VL_GPU
+    if (Model3D::deviceBytes(p) > 0.95 * dev.freeBytes) { fprintf(stderr, "  ! Not enough GPU memory for this grid. Lower nx, ny or nz.\n"); return 1; }
+#endif
+    return run(p, outDir);
+  }
+  if (!menu(p, dev)) return 0;
+  const int rc = run(p, outDir);
+  ask("\n  Press Enter to exit.");
+  return rc;
+}
