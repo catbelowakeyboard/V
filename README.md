@@ -76,7 +76,7 @@ The page is built from `src/` (`core.js` = numerics and NetCDF writer, `params.j
 sliders and presets, `ui.js` = interface, `style.css`, `template.html`):
 
 ```
-python3 build.py   # writes vortexlab.html
+python3 src/build.py   # writes vortexlab.html in the repo root (works from any folder)
 ```
 
 `core.js` has no browser dependencies, so it also runs under Node.js:
