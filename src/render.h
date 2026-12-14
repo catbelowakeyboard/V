@@ -25,6 +25,68 @@ enum { R3_FOG = 0, R3_VORT = 1, R3_GHOST = 2 };
 // optional camera: look at (x, y, z) in the grid's frame (m), from zoom x the default distance
 struct Camera { double x = 0, y = 0, z = 0, zoom = 1; };
 
+// the camera, for drawing lines and specks over a rendered frame (domain-frame coordinates)
+struct Proj { float ox, oy, oz, fx, fy, fz, rx, ry, ux, uy, uz, thf, asp, pang; int W, H; };
+HD inline bool project(const Proj& P, float x, float y, float z, float& px, float& py, float& dist) {
+  const float rx = x - P.ox, ry = y - P.oy, rz = z - P.oz, dep = rx * P.fx + ry * P.fy + rz * P.fz;
+  if (dep < 1) return false;
+  px = ((rx * P.rx + ry * P.ry) / (dep * P.thf * P.asp) + 1) * 0.5f * P.W; py = (1 - (rx * P.ux + ry * P.uy + rz * P.uz) / (dep * P.thf)) * 0.5f * P.H;
+  dist = sqrtf(rx * rx + ry * ry + rz * rz); return true;
+}
+// a thin 3D line w meters wide (fainter than a pixel: at least minA), hanging sag meters in the middle, over
+// the frame wherever nothing nearer hides it
+HD inline void drawLine(unsigned char* out, const float* DEP, const Proj& P, float ax, float ay, float az, float bx, float by, float bz,
+                        float sag, float w, float minA, float cr, float cg, float cb) {
+  const int nseg = sag > 0 ? 8 : 1;
+  for (int sgi = 0; sgi < nseg; sgi++) {
+    const float s0 = (float)sgi / nseg, s1 = (float)(sgi + 1) / nseg;
+    float X0, Y0, D0, X1, Y1, D1;
+    if (!project(P, ax + s0 * (bx - ax), ay + s0 * (by - ay), az + s0 * (bz - az) - 4 * sag * s0 * (1 - s0), X0, Y0, D0)) continue;
+    if (!project(P, ax + s1 * (bx - ax), ay + s1 * (by - ay), az + s1 * (bz - az) - 4 * sag * s1 * (1 - s1), X1, Y1, D1)) continue;
+    if ((X0 < 0 && X1 < 0) || (Y0 < 0 && Y1 < 0) || (X0 >= P.W && X1 >= P.W) || (Y0 >= P.H && Y1 >= P.H)) continue;
+    const int n = (int)fminf(fmaxf(fabsf(X1 - X0), fabsf(Y1 - Y0)), 3000.f) + 1;
+    for (int k = 0; k <= n; k++) {
+      const float f = (float)k / n, X = X0 + f * (X1 - X0), Y = Y0 + f * (Y1 - Y0), D = D0 + f * (D1 - D0);
+      if (X < 0 || Y < 0 || X >= P.W || Y >= P.H) continue;
+      const float wp = w / (D * P.pang);   // width in pixels
+      if (wp < 1.5f) {   // thinner than a pixel or so: one pixel, faint
+        const long q = (long)Y * P.W + (long)X;
+        if (D > DEP[q] * 1.002f + 0.5f) continue;
+        const float a = fminf(1.f, fmaxf(wp, minA));
+        unsigned char* o = out + q * 3;
+        o[0] = (unsigned char)(o[0] + a * (cr - o[0])); o[1] = (unsigned char)(o[1] + a * (cg - o[1])); o[2] = (unsigned char)(o[2] + a * (cb - o[2]));
+        continue;
+      }
+      // wider: a solid round brush, lit on one side
+      const int R = (int)fminf(0.5f * wp, 40.f); const float r2 = 0.25f * wp * wp;
+      for (int b = -R; b <= R; b++) for (int a2 = -R; a2 <= R; a2++) {
+        if (a2 * a2 + b * b > r2) continue;
+        const int XX = (int)X + a2, YY = (int)Y + b; if (XX < 0 || YY < 0 || XX >= P.W || YY >= P.H) continue;
+        const long q = (long)YY * P.W + XX;
+        if (D > DEP[q] * 1.002f + 0.5f) continue;
+        const float sh = 1.15f - 0.45f * (a2 + R) / (2.f * R + 1);
+        unsigned char* o = out + q * 3; o[0] = (unsigned char)fminf(cr * sh, 255.f); o[1] = (unsigned char)fminf(cg * sh, 255.f); o[2] = (unsigned char)fminf(cb * sh, 255.f);
+      }
+    }
+  }
+}
+// power pole k (domain frame): base, top, and the two ends of its crossarm, leaning as it is now
+HD inline void poleGeom(const TerrainView& T, long k, float fsx, float fsy, float& bx, float& by, float& tx, float& ty, float& tz,
+                        float& lx, float& ly, float& lz, float& rx, float& ry, float& rz) {
+  const uint32_t h = thash((uint32_t)k, 5u, T.seed);
+  auto ang = [&](int st) { return st == 0 ? 0.035f * hf(h) : (st == 1 ? 0.25f + 0.35f * hf(h * 3u + 1u) : 1.5f); };
+  const int st = T.pls[k], pr = T.plp[k]; const float tau = T.tnow - T.plt[k];
+  float a = ang(st);
+  if (tau >= 0 && tau < 1.5f) { const float f = (tau / 1.5f) * (tau / 1.5f); a = ang(pr) + (a - ang(pr)) * f; }
+  const float d = st == 0 ? 6.2831853f * hf(h * 7u + 2u) : T.pld[k], H = 10.5f;
+  bx = T.plx[k] - fsx; by = T.ply[k] - fsy;
+  const float ex = sinf(a) * cosf(d), ey = sinf(a) * sinf(d), ez = cosf(a);
+  tx = bx + H * ex; ty = by + H * ey; tz = H * ez;
+  const float cx = bx + 0.9f * H * ex, cy = by + 0.9f * H * ey, cz = 0.9f * H * ez, la = T.pla[k];
+  const float ax = -sinf(la), ay = cosf(la);   // the crossarm: across the road
+  lx = cx - 1.2f * ax; ly = cy - 1.2f * ay; lz = cz; rx = cx + 1.2f * ax; ry = cy + 1.2f * ay; rz = cz;
+}
+
 struct FogRenderer {
 #if VL_GPU || defined(VL_HIRES)
   static constexpr int W = 1920, H = 1080;
@@ -190,6 +252,22 @@ struct FogRenderer {
       out[o + 2] = (unsigned char)fminf(cb + T * bb, 255.f);
       DEP[q] = fminf(tOpaque, tHalf);
     });
+    // power poles and their wires
+    if (ter && TV.npl > 0) {
+      const Proj P = { ox, oy, oz, fx, fy, fz, rx_, ry_, ux, uy, uz, thf, asp, pang, W_, H_ };
+      pfor(TV.npl, LAMBDA(long k) {
+        float bx, by, tx, ty, tz, lx, ly, lz, rx, ry, rz; poleGeom(TV, k, fsx, fsy, bx, by, tx, ty, tz, lx, ly, lz, rx, ry, rz);
+        float X, Y, D; if (!project(P, bx, by, 5.f, X, Y, D) || X < -400 || Y < -400 || X > P.W + 400 || Y > P.H + 400) return;
+        drawLine(out, DEP, P, bx, by, 0.f, tx, ty, tz, 0.f, 0.28f, 0.1f, 92, 72, 54);
+        drawLine(out, DEP, P, lx, ly, lz, rx, ry, rz, 0.f, 0.12f, 0.06f, 80, 64, 50);
+        const int n = TV.pln[k]; if (n < 0) return;
+        float bx2, by2, tx2, ty2, tz2, lx2, ly2, lz2, rx2, ry2, rz2; poleGeom(TV, n, fsx, fsy, bx2, by2, tx2, ty2, tz2, lx2, ly2, lz2, rx2, ry2, rz2);
+        const float sag = (TV.pls[k] == 2 || TV.pls[n] == 2) ? 0.2f : 0.8f;
+        drawLine(out, DEP, P, lx, ly, lz, lx2, ly2, lz2, sag, 0.025f, 0.05f, 36, 36, 40);
+        drawLine(out, DEP, P, rx, ry, rz, rx2, ry2, rz2, sag, 0.025f, 0.05f, 36, 36, 40);
+        drawLine(out, DEP, P, tx, ty, tz, tx2, ty2, tz2, sag, 0.025f, 0.05f, 36, 36, 40);
+      });
+    }
     // debris: dark specks (a disc when close), hidden behind trees, the ground and thick fog
     if (ter && TV.np > 0) {
       const float* PX = TV.px; const float* PY = TV.py; const float* PZ = TV.pz; const float* PS = TV.psz;
@@ -205,8 +283,11 @@ struct FogRenderer {
         const uint32_t hq = thash((uint32_t)s, 11u, 5u);
         const float tum = stt == 1 ? 0.35f + 0.65f * fabsf(sinf(tnow_ * (2.f + 6.f * hf(hq)) + 6.2831853f * hf(hq * 3u + 1u))) : 1.f;
         const float dist = sqrtf(rx * rx + ry * ry + rz * rz), pw = dist * pang, rad = 0.5f * PS[s] * tum / pw;
-        const float a = fminf(1.f, fmaxf(2 * rad, stt == 2 ? 0.12f : 0.22f)) * (stt == 2 ? 0.7f : 0.9f);
+        // flying pieces stay visible as specks; those lying on the ground cover only what they cover (a sprinkle,
+        // not a carpet), and look paler: splintered wood, dried leaves
+        const float a = stt == 2 ? fminf(1.f, fmaxf(3.f * rad * rad, 0.02f)) * 0.75f : fminf(1.f, fmaxf(2 * rad, 0.22f)) * 0.9f;
         float cR = PK[s] ? 52.f : 66.f, cG = PK[s] ? 43.f : 64.f, cB = PK[s] ? 35.f : 40.f;   // branches, leaves
+        if (stt == 2) { cR = PK[s] ? 104.f : 92.f; cG = PK[s] ? 88.f : 86.f; cB = PK[s] ? 68.f : 50.f; }
         if (PK[s] == 2) {   // from buildings: wood, shingles, siding and insulation
           const float k = hf(thash((uint32_t)s, 3u, 7u));
           if (k < 0.45f) { cR = 118; cG = 96; cB = 72; } else if (k < 0.75f) { cR = 62; cG = 62; cB = 66; } else { cR = 196; cG = 190; cB = 176; }
