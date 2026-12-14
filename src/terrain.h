@@ -14,14 +14,48 @@
 #include "land.h"
 #include <algorithm>
 #include <vector>
+#include <map>
 
 // what a restart file holds of the terrain
+// power poles every 45 m along the paved country roads in [xa,xb] x [ya,yb], on one side, wired pole to pole
+// (not in towns, water, crossings): where, the line's direction, the next pole on the line (-1: none)
+inline void layPoles(const LandView& L, double xa, double xb, double ya, double yb, std::vector<float>& hx, std::vector<float>& hy,
+                     std::vector<float>& ha, std::vector<int>& hn) {
+  for (int ax = 0; ax < 2; ax++) {
+    const uint32_t s = L.seed ^ (ax ? 0xabcd01u : 0x5eed02u);
+    const double c0 = ax ? ya : xa, c1 = ax ? yb : xb, a0 = ax ? xa : ya, a1 = ax ? xb : yb;
+    for (int i = (int)floor(c0 / LAND_RS) - 1; i <= (int)ceil(c1 / LAND_RS) + 1 && hx.size() < 400000; i++) {
+      if (roadKind(i, s) != 1) continue;
+      const float side = hf(thash((uint32_t)i, 3u, s ^ 0x9090u)) < 0.5f ? -1.f : 1.f;
+      int prev = -1;
+      for (double al = floor(a0 / 45) * 45; al < a1; al += 45) {
+        const float alf = (float)al;
+        if (!roadSeg(i, alf, s)) { prev = -1; continue; }
+        const float c = roadLine(i, alf, s) + side * 7.5f, x = ax ? alf : c, y = ax ? c : alf;
+        float sh; bool ok = !waterAt(x, y, L.seed, sh) && sh < 0.05f;
+        if (ok) { RoadHit Rh; roadNear(x, y, L.seed, Rh); ok = Rh.d > 1.f; }
+        if (ok && L.city) {
+          const int ti = (int)floorf(x / L.TC), tj = (int)floorf(y / L.TC); Town Tn;
+          if (townAt(L.TC, L.seed, ti, tj, Tn)) { float u, v, rr; toTown(Tn, x, y, u, v); ok = lotKind(Tn, (int)floorf(u / Tn.lu), (int)floorf(v / Tn.lv), rr) == 0 && rr > 1.15f; }
+        }
+        if (!ok) { prev = -1; continue; }
+        const float dc = roadLine(i, alf + 5.f, s) - (c - side * 7.5f);
+        const int idx = (int)hx.size();
+        hx.push_back(x); hy.push_back(y); ha.push_back(ax ? atan2f(dc, 5.f) : atan2f(5.f, dc)); hn.push_back(-1);
+        if (prev >= 0) hn[prev] = idx;
+        prev = idx;
+      }
+    }
+  }
+}
+
 struct TerrainState {
   double cs = 0; int GI0 = 0, GJ0 = 0, TW = 0, TH = 0;
   std::vector<unsigned char> st; std::vector<float> dir;
   unsigned cnt = 0; long np = 0;
   std::vector<float> px, py, pz, pvx, pvy, pvz, pvt, psz; std::vector<unsigned char> pst, pk;
   std::vector<unsigned char> bst;   // building states
+  std::vector<float> plx, ply, pld; std::vector<unsigned char> pls;   // power poles: where, lean direction, state
 };
 
 // smooth noise with 4 octaves, 0..1 (where the forest patches are)
@@ -95,6 +129,8 @@ struct Terrain {
   // towns: per town cell the first entry of its lots (or -1); per entry its town cell and building state
   int* tbase = nullptr; int* bown = nullptr; unsigned char* bst = nullptr; long nB = 0, nBuild = 0;
   float* btm = nullptr; float* bdir = nullptr; unsigned char* bfrom = nullptr;   // building damage animations
+  // power poles along the paved country roads: where, line direction, lean direction, when hit; next on the line; state, state before
+  long npl = 0; float *plx = nullptr, *ply = nullptr, *pla = nullptr, *pld = nullptr, *plt = nullptr; int* pln = nullptr; unsigned char *pls = nullptr, *plp = nullptr;
   DebrisPool pool() const { DebrisPool d = { px, py, pz, pvx, pvy, pvz, pvt, psz, pst, pk, NP }; return d; }
 
   // tEnd: end of the run (s), for the ground the domain covers when it follows the storm
@@ -140,6 +176,27 @@ struct Terrain {
       { float* BT = btm; float* BD = bdir; unsigned char* BF = bfrom; pfor(std::max(nB, 1L), LAMBDA(long e) { BT[e] = -1e9f; BD[e] = 0; BF[e] = 0; }); }
       L.btm = btm; L.bdir = bdir; L.bfrom = bfrom;
       m.bldg = true;
+    }
+    // power poles every 45 m along the paved country roads, on one side, wired pole to pole (not in towns, water, crossings)
+    if (L.fields) {
+      std::vector<float> hx, hy, ha; std::vector<int> hn;
+      layPoles(L, xa, xb, ya, yb, hx, hy, ha, hn);
+      npl = (long)hx.size();
+      if (npl) {
+        plx = dalloc<float>(npl); ply = dalloc<float>(npl); pla = dalloc<float>(npl); pld = dalloc<float>(npl); plt = dalloc<float>(npl);
+        pln = dalloc<int>(npl); pls = dalloc<unsigned char>(npl); plp = dalloc<unsigned char>(npl);
+        std::vector<float> hd(npl, 0.f), ht(npl, -1e9f); std::vector<unsigned char> hs(npl, 0);
+        if (rs && !rs->plx.empty()) {   // continuing: the poles that were down stay down (same places)
+          std::map<std::pair<long, long>, size_t> at;
+          for (size_t k = 0; k < rs->plx.size(); k++) at[{ lround(rs->plx[k] * 10), lround(rs->ply[k] * 10) }] = k;
+          for (long k = 0; k < npl; k++) {
+            auto it = at.find({ lround(hx[k] * 10), lround(hy[k] * 10) });
+            if (it != at.end()) { hs[k] = rs->pls[it->second]; hd[k] = rs->pld[it->second]; }
+          }
+        }
+        to_dev(plx, hx.data(), npl); to_dev(ply, hy.data(), npl); to_dev(pla, ha.data(), npl); to_dev(pld, hd.data(), npl); to_dev(plt, ht.data(), npl);
+        to_dev(pln, hn.data(), npl); to_dev(pls, hs.data(), npl); to_dev(plp, hs.data(), npl);
+      }
     }
     // where the forest is: everywhere, or patches from smooth noise, with the cover fraction asked for;
     // no trees on roads, water, streets and buildings; hedgerows along some fields, trees in yards
@@ -202,12 +259,14 @@ struct Terrain {
     view.trees = p.trees > 0.5; view.GI0 = GI0; view.GJ0 = GJ0; view.TW = TW; view.TH = TH; view.cs = (float)cs; view.th = (float)p.tree_height;
     view.hmax = (float)(1.25 * p.tree_height + 1);   // tallest crown top: 1.3 x height x 0.96
     view.st = st; view.dir = dir; view.tbt = tbt; view.fown = fown; view.tnow = view.L.tnow = (float)m.t;
+    view.npl = npl; view.plx = plx; view.ply = ply; view.pla = pla; view.pld = pld; view.plt = plt; view.pln = pln; view.pls = pls; view.plp = plp;
     view.np = NP; view.px = px; view.py = py; view.pz = pz; view.psz = psz; view.pst = pst; view.pk = pk;
   }
 
   void release() {
     if (!on) return;
     if (tbase) { dfree(tbase); dfree(bown); dfree(bst); dfree(btm); dfree(bdir); dfree(bfrom); tbase = nullptr; bown = nullptr; bst = nullptr; nB = 0; }
+    if (npl) { dfree(plx); dfree(ply); dfree(pla); dfree(pld); dfree(plt); dfree(pln); dfree(pls); dfree(plp); npl = 0; }
     dfree(st); dfree(dir); dfree(tbt); dfree(fown); dfree(px); dfree(py); dfree(pz); dfree(pvx); dfree(pvy); dfree(pvz); dfree(pvt); dfree(psz); dfree(pst); dfree(pk); dfree(cnt);
     on = false;
   }
@@ -426,6 +485,28 @@ struct Terrain {
         }
       });
     }
+    // power poles: lean over at 1.25 x tree_break (x their strength) at 9 m, go down at 1.4 x
+    if (npl > 0) {
+      const float *PLX = plx, *PLY = ply; float *PLD = pld, *PLT = plt; unsigned char *PLS = pls, *PLP = plp;
+      pfor(npl, LAMBDA(long k) {
+        const unsigned char s0 = PLS[k]; if (s0 == 2) return;
+        const float xg = PLX[k] - sx, yg = PLY[k] - sy;
+        if (xg < 0 || yg < 0 || xg >= Lx || yg >= Ly) return;
+        int ii = (int)(xg * idx), jj = (int)(yg * idx); if (ii > NX - 1) ii = NX - 1; if (jj > NY - 1) jj = NY - 1;
+        if (EG[(long)jj * NX + ii] > 0.5f) return;
+        const float kz = zIndex(ZLC, 9.f, Hm);
+        const float uc = sampleStag(U, NX, NY, NZ, xg * idx, yg * idx - 0.5f, kz) + um, vc = sampleStag(V, NX, NY, NZ, xg * idx - 0.5f, yg * idx, kz) + vm;
+        const float spd = sqrtf(uc * uc + vc * vc);
+        const float r = hf(thash((uint32_t)k, 0x51ed2u, sd ^ (0x2545f491u * (uint32_t)(sec + 1))));
+        const float gust = gusts ? spd * (1.f + 0.4f / logf(9.f) * 2.4f * 2.5f * r * r) : spd;
+        const float lim = 1.25f * brk * (0.85f + 0.3f * hf(thash((uint32_t)k, 77u, sd ^ 0x9e37u)));
+        unsigned char ns = s0;
+        if (gust >= 1.4f * lim) ns = 2; else if (gust >= lim) ns = 1;
+        if (ns <= s0) return;
+        PLP[k] = s0; PLS[k] = ns; PLT[k] = tnow;
+        if (s0 == 0) PLD[k] = atan2f(vc, uc);
+      });
+    }
     // the pieces in the air: they lag the wind by their response time (vt / g) and fall at vt; each also
     // feels its own slowly changing gusts (the eddies of the model's turbulence, ~4 s long), so they swirl
     // smoothly instead of jittering. Out of the domain they ride the wind at its edge until they land or
@@ -501,5 +582,7 @@ struct Terrain {
     g(s.px, px); g(s.py, py); g(s.pz, pz); g(s.pvx, pvx); g(s.pvy, pvy); g(s.pvz, pvz); g(s.pvt, pvt); g(s.psz, psz);
     s.pst.resize(NP); s.pk.resize(NP); to_host(s.pst.data(), pst, NP); to_host(s.pk.data(), pk, NP);
     s.bst.resize(nB); if (nB) to_host(s.bst.data(), bst, nB);
+    s.plx.resize(npl); s.ply.resize(npl); s.pld.resize(npl); s.pls.resize(npl);
+    if (npl) { to_host(s.plx.data(), plx, npl); to_host(s.ply.data(), ply, npl); to_host(s.pld.data(), pld, npl); to_host(s.pls.data(), pls, npl); }
   }
 };

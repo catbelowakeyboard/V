@@ -68,8 +68,14 @@ prints plain text instead. After a run it goes back to the menu with the same se
 
 - `ground = 'grass'` (default): countryside under a stormy sky in the fog and damage movies,
   all generated from `seed`: farm fields with their own crops (wheat with tramlines, corn
-  rows, plowed furrows, cut hay, pasture), hedgerows, paved country roads and dirt tracks,
-  rivers and ponds. Up close it shows finer grass, soil and stones. Water counts as smooth
+  rows, plowed furrows, cut hay, pasture), hedgerows, roads and rivers and ponds. Roads come in
+  three kinds: gravel tracks (wheel ruts), paved two-lane roads (shoulders, white edge lines,
+  a double yellow center line that turns dashed in passing zones), and about one line in nine
+  a divided highway (two lanes each way, a grass median, dashed lane lines); roads cross rivers
+  on bridges. **Power lines** run along the paved country roads: wooden poles every 45 m with a
+  crossarm and three sagging wires. A pole leans over when the wind at 9 m passes 1.25 times
+  `tree_break` (each pole +-15%, with gusts) and goes down at 1.4 times that, pulling its wires
+  down. Up close it shows finer grass, soil and stones. Water counts as smooth
   ground in the surface drag. `'plain'`: just grass. `'grid'`: the old dark ground with a
   250 m grid.
 - `trees = 'yes'` (default): a forest of conifers and broadleaf trees, one tree every ~7 m.
@@ -79,14 +85,26 @@ prints plain text instead. After a run it goes back to the menu with the same se
   - `tree_height`: typical height (each tree 0.7 to 1.3 times it).
   - **Canopy drag** (`tree_drag`, Cd x leaf area density): the trees slow the wind in the
     lowest levels, so the vortex feels a rougher ground. Broken trees drag less.
+  - **Leaves**: broadleaf crowns are clumps of foliage, conifers stacked tiers of branches, both
+    with sky showing through the gaps.
   - **Trees knocked down**: a tree breaks when the wind at its top passes `tree_break` (each
     tree +-25%). With `tree_gusts = 'on'` (default) each tree also feels random gusts every
     second (most small, a few up to about 1.8 times the steady wind, as over a real forest),
     so the damage is patchy like real treefall. It falls in the direction the wind blew, so the damage path shows the pattern of
     the wind: the curved, converging treefall of a real tornado track.
-  - **Debris**: each broken tree throws up `tree_debris` pieces, leaves and branches, that the
-    3D wind carries with some inertia (they lag the wind and fall at their own speed). They land,
-    get picked up again by strong wind, or leave through the open sides.
+  - **Damage stages**, as the wind rises past each tree's limit (`tree_break` +-25%):
+    - from 0.7 times the limit, a broadleaf tree is **stripped** of its leaves (bare limbs and twigs);
+    - at the limit it breaks: most are **uprooted** (they fall whole, with the root plate), some
+      **snap** (a jagged stump stands, the top lies beside it; conifers snap more often), and
+      some stay standing with their limbs torn off. Falling takes about 3 s in the movies;
+    - from 1.5 times the limit, what still stands (stumps and limbless trunks) is **debarked**:
+      pale, stripped wood, as in the most violent tornadoes.
+    The damage movie counts the trees down and debarked.
+  - **Debris**: each broken tree throws up `tree_debris` pieces: leaves (light, slow to fall),
+    bark, twigs and limbs (heavier, falling fast). A stripped tree throws leaves, a debarked one
+    bark. The 3D wind carries them with inertia (heavy pieces lag the wind longer) and smooth
+    turbulence, so they spread out along and across the path; they land, get picked up again
+    by strong wind, and keep flying past the open sides (the ground goes on to the horizon).
   - Trees under the domain can break; the forest around it is scenery to the horizon.
   - The model's winds are smooth averages over a grid cell, so `tree_break` is a bit lower
     than real trees need (20 m/s by default; 38 m/s in `translate` and `spindown`, whose
@@ -106,8 +124,12 @@ toward the edge. Streets run on a grid turned at a random angle for each town.
   `city_break` (each house +-25%), and is destroyed at 1.7 times that. Bigger buildings are
   stronger: offices and apartments 1.4 to 2 times, garages and towers 3 times. A torn-off
   roof shows the rooms below; a destroyed building is a heap of rubble with debris around.
-- `city_debris` pieces (boards, shingles, siding, insulation) fly from each destroyed
+- In the movies the damage happens over time: a roof peels off from the windward edge over
+  3 s, and a building comes down over 4 s, throwing pieces as it goes.
+- `city_debris` pieces (light insulation and shingles, boards, heavy beams) fly from each destroyed
   building, a third of that from a torn-off roof.
+- Towns have curbs, sidewalks, planting strips with street trees, lane lines, crosswalks and
+  stop bars; highways run through them.
 - The time series has `buildings_hit` (roof off or worse) and `buildings_destroyed`; the
   damage movie shows them too.
 
@@ -116,7 +138,8 @@ toward the edge. Streets run on a grid turned at a random angle for each town.
 Every run writes a restart file at the end, also when stopped with Ctrl+C:
 `..._restart_020m00s.vlr` (the time is in the name). With `rstfrq` set it also writes one
 every `rstfrq` seconds. A restart file holds everything about the run at that moment: the
-winds and fog, the fog patches, the trees and debris, and the swath.
+winds and fog, the fog patches, the trees and debris, the buildings and power poles, and the swath.
+Restart files made by older versions of VortexLab can't be read (the format changed).
 
 To continue a run, use **Continue a run from a restart file** in the menu (you can drag the
 file into the window), set `timax` (the total run length, so past the restart time) and
