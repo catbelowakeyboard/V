@@ -507,6 +507,7 @@ static int run(const Params& p, const std::string& outDir, bool interactive) {
         if (vcx == vcx && vcy == vcy) { dcam.x += 0.2 * (vcx - dcam.x); dcam.y += 0.2 * (vcy - dcam.y); }
         unsigned char* q = fr.render(vortNow(), NX, NY, NZ, m.dx, m.dz, sx, sy, R3_GHOST, zm, zsign, GroundTex(), &ter.view, &dcam);
         std::string lab = p.trees > 0.5 ? "trees down: " + withCommas((long)ter.treesDown()) : "";
+        if (p.trees > 0.5) { const long db = (long)ter.treesDebarked(); if (db > 0) lab += " (" + withCommas(db) + " debarked)"; }
         if (p.city > 0.5) lab += (lab.empty() ? "" : "   ") + std::string("buildings hit: ") + withCommas((long)ter.buildingsHit()) + " (" + withCommas((long)ter.buildingsDestroyed()) + " destroyed)";
         labelFrame(q, fr.W, fr.H, "Damage and debris", lab + "    white: the vortex", m.t); px = q;
       }

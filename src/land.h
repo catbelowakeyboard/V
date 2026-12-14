@@ -15,26 +15,38 @@
 
 // ------------------------------------------------------------------ roads ----
 #define LAND_RS 1100.f   // road grid spacing (m)
+#define BPEEL 3.f        // seconds a roof takes to peel off
+#define BCOLL 4.f        // seconds a destroyed building takes to come down
 
 // x of north-south road i at height y (and y of east-west road j at x, with another seed)
 HD inline float roadLine(int i, float along, uint32_t sd) {
   return (i + 0.5f + 0.5f * (hf(thash((uint32_t)i, 7u, sd)) - 0.5f)) * LAND_RS
          + 70.f * (vnoise2(along / 950.f, i * 17.31f, sd ^ 0x1111u) - 0.5f) + 16.f * (vnoise2(along / 260.f, i * 5.17f, sd ^ 0x1212u) - 0.5f);
 }
-HD inline bool roadSeg(int i, float along, uint32_t sd) { return hf(thash((uint32_t)i, (uint32_t)(int)floorf(along / LAND_RS + 0.37f), sd ^ 0x2121u)) < 0.72f; }
-HD inline int roadPaved(int i, uint32_t sd) { return hf(thash((uint32_t)i, 99u, sd ^ 0x3131u)) < 0.45f; }
+// what road line i is: 2 a divided highway (about 1 in 9 lines, never broken), 1 a paved two-lane road, 0 gravel
+HD inline int roadKind(int i, uint32_t sd) {
+  if (hf(thash((uint32_t)i, 55u, sd ^ 0x4141u)) < 0.11f) return 2;
+  return hf(thash((uint32_t)i, 99u, sd ^ 0x3131u)) < 0.45f ? 1 : 0;
+}
+HD inline bool roadSeg(int i, float along, uint32_t sd) {
+  return roadKind(i, sd) == 2 || hf(thash((uint32_t)i, (uint32_t)(int)floorf(along / LAND_RS + 0.37f), sd ^ 0x2121u)) < 0.72f;
+}
+HD inline int roadPaved(int i, uint32_t sd) { return roadKind(i, sd) >= 1; }
+// half width of the paved or graveled part: highway (median 9 m, two 3.7 m lanes and shoulders each way), road, gravel
+HD inline float roadHalfWidth(int kind) { return kind == 2 ? 20.2f : (kind == 1 ? 3.6f : 2.6f); }
 
-// nearest road: signed distance to its edge (negative on the road), half width, paved, distance to its middle
-struct RoadHit { float d = 1e9f, hw = 0, mid = 1e9f; int paved = 0; };
+// nearest road: signed distance to its edge (negative on the road), half width, kind, distance to its
+// middle, position along it, and which line it is (axis, index)
+struct RoadHit { float d = 1e9f, hw = 0, mid = 1e9f, al = 0; int paved = 0, kind = -1, ax = 0, i = 0; };
 HD inline void roadNear(float x, float y, uint32_t sd, RoadHit& R) {
   for (int ax = 0; ax < 2; ax++) {
     const float c = ax == 0 ? x : y, al = ax == 0 ? y : x; const uint32_t s = sd ^ (ax ? 0xabcd01u : 0x5eed02u);
     const int i0 = (int)floorf(c / LAND_RS);
     for (int i = i0 - 1; i <= i0 + 1; i++) {
       if (!roadSeg(i, al, s)) continue;
-      const int pv = roadPaved(i, s); const float hw = pv ? 3.5f : 1.8f;
+      const int kd = roadKind(i, s); const float hw = roadHalfWidth(kd);
       const float m = fabsf(c - roadLine(i, al, s));
-      if (m - hw < R.d) { R.d = m - hw; R.hw = hw; R.mid = m; R.paved = pv; }
+      if (m - hw < R.d) { R.d = m - hw; R.hw = hw; R.mid = m; R.paved = kd >= 1; R.kind = kd; R.al = al; R.ax = ax; R.i = i; }
     }
   }
 }
@@ -397,6 +409,51 @@ HD inline bool bldgTrace(const Bldg& B, float ou, float ov, float oz, float du, 
   return true;
 }
 
+// A building as it is now (B0: as built, s: its state), damage under way included: a roof peeling off
+// from the windward edge (the line moves downwind across it in BPEEL seconds), a destroyed building
+// coming down (BCOLL seconds). Ray in the town frame; (rx, ry, rz): the ray direction in the world.
+HD inline bool bldgNow(const LandView& L, const Town& T, long e, unsigned char s, const Bldg& B0, float ou, float ov, float oz,
+                       float du, float dv, float dz, float tb, float pang, float rx, float ry, float rz, float& th, float& cr, float& cg, float& cb) {
+  float tau = 1e30f; unsigned char from = 1;
+  if (L.btm && e >= 0) { tau = L.tnow - L.btm[e]; from = L.bfrom[e]; if (tau < 0) tau = 1e30f; }
+  int face; Bldg Bh;
+  if (s == 2 && tau < BPEEL && from == 1) {
+    if (!bldgTrace(B0, ou, ov, oz, du, dv, dz, tb, th, face, Bh)) return false;
+    const float hu = ou + th * du, hv = ov + th * dv, hz = oz + th * dz, f = tau / BPEEL;
+    const float wd = L.bdir[e], wx = cosf(wd), wy = sinf(wd), wu = T.ca * wx + T.sa * wy, wv = -T.sa * wx + T.ca * wy;
+    const float sc = ((hu - B0.bu) * wu + (hv - B0.bv) * wv) / fmaxf(B0.hu * fabsf(wu) + B0.hv * fabsf(wv), 1e-3f), line = -1 + 2 * f;
+    const bool roof = face >= 4;
+    if (roof && sc < line) {   // gone here already: what is under the roof
+      Bldg B2 = B0; damaged(B2, 2);
+      if (!bldgTrace(B2, ou, ov, oz, du, dv, dz, tb, th, face, Bh)) return false;
+      shadeBldg(T, Bh, 2, face, ou + th * du, ov + th * dv, oz + th * dz, th * pang, rx, ry, rz, cr, cg, cb);
+      return true;
+    }
+    shadeBldg(T, Bh, roof ? 1 : (f > 0.4f ? 2 : 1), face, hu, hv, hz, th * pang, rx, ry, rz, cr, cg, cb);
+    if (roof && sc < line + 0.15f) {   // the torn edge: shingles lifting, the deck showing through
+      const float q = hf(thash((uint32_t)(int)floorf(hu * 1.5f), (uint32_t)(int)floorf(hv * 1.5f), B0.h ^ 0x77u));
+      const float m = q < 0.5f ? 0.55f : 1.25f; cr *= m; cg *= m; cb *= m;
+    }
+    return true;
+  }
+  if (s == 3 && tau < BCOLL) {
+    Bldg Bp = B0; damaged(Bp, from); Bldg B3 = B0; damaged(B3, 3);
+    const float k = (tau / BCOLL) * (tau / BCOLL);
+    Bldg Bc = Bp;
+    Bc.hw = Bp.hw + k * (B3.hw - Bp.hw); Bc.hr = Bp.hr + k * (B3.hr - Bp.hr);
+    Bc.hu = Bp.hu + k * (B3.hu - Bp.hu); Bc.hv = Bp.hv + k * (B3.hv - Bp.hv);
+    if (Bp.tierH > 0) Bc.tierH = Bp.tierH * Bc.hw / Bp.hw;
+    if (!bldgTrace(Bc, ou, ov, oz, du, dv, dz, tb, th, face, Bh)) return false;
+    shadeBldg(T, Bh, k < 0.45f ? from : 3, face, ou + th * du, ov + th * dv, oz + th * dz, th * pang, rx, ry, rz, cr, cg, cb);
+    if (k >= 0.45f) { const float d = 1.f - 0.25f * (1 - k); cr *= d; cg *= d; cb *= d; }
+    return true;
+  }
+  Bldg Bd = B0; damaged(Bd, s);
+  if (!bldgTrace(Bd, ou, ov, oz, du, dv, dz, tb, th, face, Bh)) return false;
+  shadeBldg(T, Bh, s, face, ou + th * du, ov + th * dv, oz + th * dz, th * pang, rx, ry, rz, cr, cg, cb);
+  return true;
+}
+
 // nearest building along the ray (ground-fixed origin O, unit direction D) closer than tmax
 HD inline float traceBuildings(const LandView& L, float ox, float oy, float oz, float dx, float dy, float dz, float tmax, float pang,
                                float& cr, float& cg, float& cb) {
@@ -432,12 +489,8 @@ HD inline float traceBuildings(const LandView& L, float ox, float oy, float oz, 
             const unsigned char s = lotState(L, ti, tj, T, Li, Lj);
             Bldg Bd;
             if (s && lotBuilding(T, L.seed, L.fields, Li, Lj, Bd)) {
-              damaged(Bd, s);
-              float th; int face; Bldg Bh;
-              if (bldgTrace(Bd, ou, ov, oz, du, dv, dz, tb, th, face, Bh)) {
-                shadeBldg(T, Bh, s, face, ou + th * du, ov + th * dv, oz + th * dz, th * pang, dx, dy, dz, cr, cg, cb);
-                return th;
-              }
+              float th;
+              if (bldgNow(L, T, lotIndex(L, ti, tj, T, Li, Lj), s, Bd, ou, ov, oz, du, dv, dz, tb, pang, dx, dy, dz, th, cr, cg, cb)) return th;
             }
             const float tn = fminf(tmu, tmv);
             if (tn >= tb) break;
@@ -484,6 +537,84 @@ HD inline void grassColor(float x, float y, float pw, uint32_t sd, float& r, flo
     r += a * (104 - r); g += a * (90 - g); b += a * (66 - b); }
 }
 
+// ------------------------------------------------------------ road paint ----
+// a painted stripe at distance c from the middle of the road (m: distance of the point), half width w,
+// with pixel size pw: coverage 0..1 (thin lines fade instead of breaking up far away)
+HD inline float stripe(float m, float c, float w, float pw) {
+  const float h = fmaxf(w, 0.5f * pw);
+  return fminf(1.f, w / h) * fminf(fmaxf((h - fabsf(m - c)) / fmaxf(pw, 1e-3f) + 0.5f, 0.f), 1.f);
+}
+// dashes along a road: on for 'on' meters of every 'period' (their average far away)
+HD inline float dashes(float al, float on, float period, float pw) {
+  const float p = al - period * floorf(al / period), sharp = p < on ? 1.f : 0.f;
+  const float f = smooth01(0.15f * period, 0.05f * period, pw);
+  return f * sharp + (1 - f) * on / period;
+}
+// asphalt: fine grain, darker patches of newer asphalt, thin cracks when seen close up (tone ~1)
+HD inline void asphalt(float x, float y, float pw, uint32_t sd, float tone, float& r, float& g, float& b) {
+  float v = tone * (1.f + 0.3f * aaNoise(x, y, pw, 8.f, 0.12f, 0.65f, sd ^ 0xa5a5u));
+  const float pt = vnoise2(x / 11.f + 0.3f, y / 7.f - 0.6f, sd ^ 0xb6b6u);
+  v *= 1 - 0.25f * smooth01(0.76f, 0.79f, pt);
+  if (pw < 0.4f) {
+    const float d = fabsf(2 * vnoise2(x / 3.2f, y / 3.2f, sd ^ 0xc7c7u) - 1) * 1.1f;
+    const float msk = smooth01(0.45f, 0.6f, vnoise2(x / 9.f, y / 9.f, sd ^ 0xd8d8u));
+    const float a = msk * fminf(1.f, 0.05f / fmaxf(pw, 0.01f)) * smooth01(0.025f + 0.5f * pw, 0.f, d);
+    v *= 1 - 0.32f * a;
+  }
+  r = v * 62; g = v * 64; b = v * 67;
+}
+HD inline void mixc(float a, float cr, float cg, float cb, float& r, float& g, float& b) { r += a * (cr - r); g += a * (cg - g); b += a * (cb - b); }
+
+// a country road over the ground color in r, g, b (R from roadNear at this point)
+//   gravel: two packed wheel tracks, loose stones, sometimes grass down the middle, dust on the grass beside it
+//   paved:  asphalt, double yellow center line (dashed where passing is allowed), white edge lines,
+//           a gravel shoulder and a damp grassy ditch
+//   highway: two carriageways around a grass median, yellow inner and white outer edge lines, dashed lane line
+HD inline void paintRoad(const RoadHit& R, float x, float y, float pw, uint32_t sd, float& r, float& g, float& b) {
+  if (R.kind < 0) return;
+  const float m = R.mid, al = R.al, aa = 0.5f * pw;
+  const uint32_t rh = thash((uint32_t)R.i, (uint32_t)R.ax, sd ^ 0x9191u);
+  if (R.kind == 0) {
+    if (R.d > 1.4f + aa) return;
+    const float st = 1.f + 0.45f * aaNoise(x, y, pw, 1.6f, 0.05f, 0.7f, sd ^ 0x6161u);
+    float gr = 142 * st, gg = 128 * st, gb = 106 * st;
+    const float rut = stripe(m, 0.85f, 0.3f, pw);
+    mixc(0.5f * rut, 116, 104, 86, gr, gg, gb);
+    if (hf(rh) < 0.4f) mixc(0.65f * stripe(m, 0.f, 0.32f, pw) * (0.6f + 0.4f * aaNoise(x, y, pw, 2.f, 0.2f, 0.6f, rh)), 92, 104, 60, gr, gg, gb);
+    const float cov = smooth01(aa, -aa, R.d), dust = R.d > 0 ? 0.35f * (1 - R.d / 1.4f) : 0.f;
+    mixc(fmaxf(cov, dust), gr, gg, gb, r, g, b);
+    return;
+  }
+  const float hw = R.hw;
+  if (R.d > 0) {   // beside the road
+    if (R.d < 1.f + aa) {
+      const float st = 1.f + 0.4f * aaNoise(x, y, pw, 1.2f, 0.05f, 0.7f, sd ^ 0x6262u);
+      mixc(0.85f * smooth01(1.f + aa, 1.f - aa, R.d), 134 * st, 124 * st, 104 * st, r, g, b);
+    } else if (R.d < 7.f) { const float dch = 1 - 0.15f * sinf(3.14159f * (R.d - 1.f) / 6.f); r *= dch; g *= dch * 1.02f; b *= dch; }
+  }
+  float cov = smooth01(aa, -aa, R.d);
+  if (R.kind == 2 && m < 10.f) {   // the median: grass in a shallow swale
+    if (m < 9.f) { const float dch = 1 - 0.14f * sinf(3.14159f * m / 9.f * 0.5f + 1.5708f); r *= dch; g *= dch * 1.02f; b *= dch; }
+    cov *= smooth01(9.f - aa, 9.f + aa, m);
+  }
+  if (cov <= 0) return;
+  float ar, ag, ab; asphalt(x, y, pw, sd, (R.kind == 2 ? 1.02f : 0.95f) * (0.92f + 0.16f * hf(rh * 3u + 1u)), ar, ag, ab);
+  const float yr = 190, yg = 156, yb = 60, wr = 212, wg = 212, wb = 204;
+  if (R.kind == 2) {
+    if (m > 17.6f) { ar *= 1.08f; ag *= 1.08f; ab *= 1.08f; }   // the outer shoulder
+    mixc(0.08f * (stripe(m, 12.05f, 0.45f, pw) + stripe(m, 15.75f, 0.45f, pw)), 40, 40, 42, ar, ag, ab);   // oil down the middle of each lane
+    mixc(0.9f * stripe(m, 9.35f, 0.08f, pw), yr, yg, yb, ar, ag, ab);
+    mixc(0.9f * stripe(m, 13.9f, 0.08f, pw) * dashes(al, 3.f, 12.f, pw), wr, wg, wb, ar, ag, ab);
+    mixc(0.9f * stripe(m, 17.6f, 0.08f, pw), wr, wg, wb, ar, ag, ab);
+  } else {
+    mixc(0.05f * (stripe(m, 1.f, 0.4f, pw) + stripe(m, 2.6f, 0.4f, pw)), 120, 120, 120, ar, ag, ab);   // polished wheel tracks
+    const bool pass = hf(thash((uint32_t)R.i, (uint32_t)(int)floorf(al / 400.f), sd ^ 0x5a5au)) < 0.4f;   // passing zones
+    mixc(0.85f * stripe(m, 0.13f, 0.05f, pw) * (pass ? dashes(al, 3.f, 12.f, pw) : 1.f), yr, yg, yb, ar, ag, ab);
+    mixc(0.85f * stripe(m, hw - 0.3f, 0.06f, pw), wr, wg, wb, ar, ag, ab);
+  }
+  mixc(cov, ar, ag, ab, r, g, b);
+}
+
 // the countryside (fields, water, roads) at (x, y) over the grass color already in r, g, b.
 // cosv: how steeply the view looks down (for the sky reflected on the water)
 HD inline void landColor(const LandView& L, float x, float y, float pw, float cosv, float& r, float& g, float& b) {
@@ -517,33 +648,30 @@ HD inline void landColor(const LandView& L, float x, float y, float pw, float co
     const float tx = 1 + 0.4f * aaNoise(x, y, pw, 24.f, 0.3f, 0.6f, F.id ^ 0x3c3cu); fr *= tx; fg *= tx; fb *= tx;
   }
   r = fr + edgeGrass * (r * 0.85f - fr); g = fg + edgeGrass * (g * 0.9f - fg); b = fb + edgeGrass * (b * 0.85f - fb);
-  // rivers and ponds
+  // rivers and ponds; roads cross them on bridges
+  RoadHit R; roadNear(x, y, sd, R);
   float shore; const int wet = waterAt(x, y, sd, shore);
   if (wet) {
     const float fres = 0.08f + 0.85f * powf(1 - fminf(fmaxf(cosv, 0.f), 1.f), 4.f);
     const float rip = pw < 4 ? 0.06f * (vnoise2(x / 1.7f, y / 0.6f, sd ^ 0x1357u) - 0.5f) : 0.f;
     r = 44 + fres * (120 - 44) + 100 * rip; g = 54 + fres * (126 - 54) + 100 * rip; b = 58 + fres * (134 - 58) + 100 * rip;
+    if (R.d < 1.2f) {   // a bridge: the deck, a concrete rail along each side
+      const float rail = smooth01(0.5f * pw + 0.5f, 0.f, fabsf(R.d - 0.6f)) * smooth01(-0.2f, 0.2f, R.d), cov = smooth01(1.2f, 0.8f, R.d);
+      r += cov * (128 - r); g += cov * (126 - g); b += cov * (120 - b);
+      if (R.d < 0.5f * pw) paintRoad(R, x, y, pw, sd, r, g, b);
+      r += rail * (176 - r); g += rail * (174 - g); b += rail * (166 - b);
+    }
     return;
   }
   if (shore > 0) { const float a = shore * 0.8f; r += a * (96 - r); g += a * (86 - g); b += a * (64 - b); }
-  // roads: asphalt with a faded middle line, or a dirt track with two wheel ruts
-  RoadHit R; roadNear(x, y, sd, R);
-  const float aa = 0.5f * pw;
-  if (R.d < aa) {
-    const float cov = smooth01(aa, -aa, R.d);
-    float rr, rg, rb;
-    if (R.paved) {
-      const float n = 0.94f + 0.12f * vnoise2(x / 2.f, y / 2.f, sd ^ 0x2468u);
-      rr = 66 * n; rg = 68 * n; rb = 70 * n;
-      if (R.mid < 0.08f + 0.5f * pw && pw < 1.5f && fmodf(fabsf(x + y), 9.f) < 5.f) { rr = 170; rg = 168; rb = 150; }
-    } else {
-      const float rut = fabsf(R.mid - 0.8f) < 0.3f ? 1.f : 0.f, c = smooth01(1.f, 0.3f, pw);
-      const float m = 1 - 0.15f * rut * c; rr = 132 * m; rg = 116 * m; rb = 90 * m;
-    }
-    r += cov * (rr - r); g += cov * (rg - g); b += cov * (rb - b);
-  } else if (R.d < 1.2f) {   // gravel shoulder
-    const float a = 0.35f * (1 - R.d / 1.2f); r += a * (120 - r); g += a * (112 - g); b += a * (96 - b);
-  }
+  paintRoad(R, x, y, pw, sd, r, g, b);
+}
+
+// a watered lawn: the grass texture, greener and more even
+HD inline void lawnColor(float x, float y, float pw, uint32_t sd, float& r, float& g, float& b) {
+  grassColor(x, y, pw, sd, r, g, b);
+  const float l = 0.3f * r + 0.59f * g + 0.11f * b;
+  r = 0.55f * (0.8f * l) + 0.45f * r * 0.8f; g = 0.55f * (1.22f * l) + 0.45f * g * 1.05f; b = 0.55f * (0.62f * l) + 0.45f * b * 0.8f;
 }
 
 // a town's ground at (x, y): streets with sidewalks, lawns and driveways, paved lots in the middle,
@@ -558,29 +686,58 @@ HD inline bool townGround(const LandView& L, float x, float y, float pw, float& 
   float rr; const int lk = lotKind(T, Li, Lj, rr);
   if (lk == 0) return false;
   const float lu = u - Li * T.lu, lv = v - Lj * T.lv;   // position in the lot
-  if (lk == 1) {   // street: asphalt in the middle of the street lots, sidewalks, grass verges
+  if (lk == 1) {   // street: asphalt with lane lines and crosswalks, curb, planting strip, sidewalk, lawn
     const bool sc = pmod(Li, T.sc) == 0, sr = pmod(Lj, 3) == 0;
-    float d = 1e9f;
-    if (sc) d = fminf(d, fabsf(lu - 0.5f * T.lu)); if (sr) d = fminf(d, fabsf(lv - 0.5f * T.lv));
+    const float ou = lu - 0.5f * T.lu, ov = lv - 0.5f * T.lv;   // from the middle of the street along v (N-S) and along u (E-W)
+    const float dU = sc ? fabsf(ou) : 1e9f, dV = sr ? fabsf(ov) : 1e9f, d = fminf(dU, dV), sw = T.sw, aa = 0.5f * pw;
+    const bool onU = dU <= dV;
+    const float m = onU ? dU : dV, other = onU ? dV : dU, al = onU ? v : u, acr = onU ? ou : ov;
     float sr_ = 0, sg_ = 0, sb_ = 0;
-    if (d < T.sw) { const float n = 0.94f + 0.1f * vnoise2(u / 3.f, v / 3.f, T.h); sr_ = 64 * n; sg_ = 66 * n; sb_ = 69 * n; }
-    else if (d < T.sw + 2.f) { sr_ = 150; sg_ = 148; sb_ = 140; }
-    else { const float n = 0.92f + 0.12f * vnoise2(u / 7.f, v / 7.f, T.h ^ 5u); sr_ = 70 * n; sg_ = 100 * n; sb_ = 50 * n; }
-    const float e = 1.f;
-    r += e * (sr_ - r); g += e * (sg_ - g); b += e * (sb_ - b);
+    // lawn, sidewalk with its joints, planting strip, curb (outside in)
+    lawnColor(x, y, pw, L.seed, sr_, sg_, sb_);
+    if (d < sw + 3.6f + aa) {
+      const float c = 1.f + 0.12f * aaNoise(u, v, pw, 3.f, 0.1f, 0.6f, T.h ^ 0x51u);
+      float cr = 160 * c, cg = 158 * c, cb = 150 * c;
+      mixc(0.35f * stripe(al - 1.5f * floorf(al / 1.5f), 0.f, 0.02f, pw), 110, 108, 102, cr, cg, cb);
+      mixc(smooth01(sw + 3.6f + aa, sw + 3.6f - aa, d), cr, cg, cb, sr_, sg_, sb_);
+    }
+    if (d < sw + 2.f + aa) {
+      float lr, lg, lb; lawnColor(x, y, pw, L.seed ^ 0x99u, lr, lg, lb);
+      mixc(smooth01(sw + 2.f + aa, sw + 2.f - aa, d), 0.92f * lr, 0.94f * lg, 0.9f * lb, sr_, sg_, sb_);
+    }
+    if (d < sw + 0.25f + aa) mixc(smooth01(sw + 0.25f + aa, sw + 0.25f - aa, d), 178, 176, 168, sr_, sg_, sb_);
+    if (d < sw + aa) {
+      float ar, ag, ab; asphalt(x, y, pw, T.h, 0.95f, ar, ag, ab);
+      mixc(0.18f * stripe(d, sw - 0.3f, 0.3f, pw), 34, 34, 36, ar, ag, ab);   // the gutter
+      const float yr = 190, yg = 156, yb = 60, wr = 212, wg = 212, wb = 204;
+      if (T.kind >= 2 && other > sw + 4.3f) {   // lane lines, away from the corners
+        mixc(0.85f * stripe(m, 0.13f, 0.05f, pw), yr, yg, yb, ar, ag, ab);
+        if (T.kind == 3) mixc(0.85f * stripe(m, 3.3f, 0.06f, pw) * dashes(al, 3.f, 9.f, pw), wr, wg, wb, ar, ag, ab);
+        mixc(0.7f * stripe(m, sw - 2.4f, 0.05f, pw), wr, wg, wb, ar, ag, ab);   // the parking lane
+      }
+      if (other < 1e8f && T.kind >= 1) {
+        if (other > sw + 0.7f && other < sw + 3.3f) {   // a crosswalk just beyond the corner: zebra bars, or two lines in villages
+          const float zb = T.kind >= 2 ? stripe(acr - floorf(acr) , 0.25f, 0.25f, pw) : stripe(other, sw + 0.85f, 0.1f, pw) + stripe(other, sw + 3.15f, 0.1f, pw);
+          mixc(0.85f * fminf(zb, 1.f), wr, wg, wb, ar, ag, ab);
+        }
+        if (ou * ov * (onU ? -1.f : 1.f) > 0) mixc(0.85f * stripe(other, sw + 3.9f, 0.22f, pw), wr, wg, wb, ar, ag, ab);   // the stop bar, on the way in
+      }
+      mixc(smooth01(sw + aa, sw - aa, d), ar, ag, ab, sr_, sg_, sb_);
+    }
+    r = sr_; g = sg_; b = sb_;
     return true;
   }
   Bldg B;
   const bool has = lotBuilding(T, L.seed, L.fields, Li, Lj, B);
   if (!has) {   // a lot without a building: a garden or a little park
     if (rr > 0.9f) return false;   // the edge of town: the fields go on
-    r = 70 * (0.9f + 0.1f * vnoise2(u / 9.f, v / 9.f, T.h)); g = 102 * (0.9f + 0.1f * vnoise2(u / 9.f, v / 9.f, T.h)); b = 50; return true;
+    lawnColor(x, y, pw, L.seed, r, g, b); return true;
   }
   const unsigned char s = lotState(L, ti, tj, T, Li, Lj);
   if (B.flat) {   // a parking lot with stripes and cars, a strip of lawn along the street
     const float n = 0.94f + 0.08f * vnoise2(u / 4.f, v / 4.f, B.h);
     const float edge = fminf(fminf(lu, T.lu - lu), fminf(lv, T.lv - lv));
-    if (edge < 2.f) { r = 72 * n; g = 104 * n; b = 52 * n; }
+    if (edge < 2.f) lawnColor(x, y, pw, L.seed, r, g, b);
     else {
       r = 84 * n; g = 86 * n; b = 88 * n;
       const float pa = lu - 2.6f * floorf(lu / 2.6f), pb = (lv - 2.f) - 18.f * floorf((lv - 2.f) / 18.f);
@@ -588,8 +745,8 @@ HD inline bool townGround(const LandView& L, float x, float y, float pw, float& 
       float c1, c2, c3; if (carAt(lu, lv - 2.f, B.h ^ 0x51u, pw, c1, c2, c3)) { r = c1; g = c2; b = c3; }
     }
   } else {        // lawn with mowing stripes; a driveway to the street
-    const float st = fmodf(lu, 3.f) < 1.5f ? 1.04f : 0.97f, c = smooth01(3.f, 1.f, pw);
-    r = 74 * (1 + c * (st - 1)); g = 108 * (1 + c * (st - 1)); b = 52 * (1 + c * (st - 1));
+    const float st = fmodf(lu, 3.f) < 1.5f ? 1.05f : 0.96f, c = smooth01(3.f, 1.f, pw);
+    lawnColor(x, y, pw, L.seed, r, g, b); r *= 1 + c * (st - 1); g *= 1 + c * (st - 1); b *= 1 + c * (st - 1);
     const bool front = pmod(Lj, 3) == 1 ? v < B.bv - B.hv : v > B.bv + B.hv;
     if (front && fabsf(u - (B.bu + 0.55f * B.hu)) < 1.5f) { r = 128; g = 126; b = 120; }
   }
@@ -609,6 +766,7 @@ HD inline bool townGround(const LandView& L, float x, float y, float pw, float& 
 // how likely a tree grows at (x, y), given the forest's own density there
 HD inline float landTreeDensity(const LandView& L, float x, float y, float forest) {
   const uint32_t sd = L.seed;
+  if (L.fields) { RoadHit R; roadNear(x, y, sd, R); if (R.kind == 2 && R.d < 2.5f) return 0.f; }   // highways run through towns too
   if (L.city) {
     const int ti = (int)floorf(x / L.TC), tj = (int)floorf(y / L.TC);
     Town T;
@@ -616,7 +774,13 @@ HD inline float landTreeDensity(const LandView& L, float x, float y, float fores
       float u, v; toTown(T, x, y, u, v);
       const int Li = (int)floorf(u / T.lu), Lj = (int)floorf(v / T.lv);
       float rr; const int lk = lotKind(T, Li, Lj, rr);
-      if (lk == 1) return rr > 1.0f ? forest * 0.3f : 0.f;
+      if (lk == 1) {   // street trees in the planting strip, not at the corners
+        if (rr > 1.0f) return forest * 0.3f;
+        const float lu = u - Li * T.lu, lv = v - Lj * T.lv;
+        const float dU = pmod(Li, T.sc) == 0 ? fabsf(lu - 0.5f * T.lu) : 1e9f, dV = pmod(Lj, 3) == 0 ? fabsf(lv - 0.5f * T.lv) : 1e9f;
+        const float d = fminf(dU, dV), other = fmaxf(dU, dV);
+        return (d > T.sw + 0.7f && d < T.sw + 1.6f && other > T.sw + 6.f) ? (T.kind >= 1 ? 0.65f : 0.3f) : 0.f;
+      }
       if (lk == 2) {
         Bldg B;
         if (!lotBuilding(T, sd, L.fields, Li, Lj, B)) return rr > 1.0f ? forest : 0.25f;   // parks
@@ -649,41 +813,62 @@ HD inline void groundColor(const TerrainView& T, float x, float y, float pw, flo
     grassColor(x, y, pw, T.seed, r, g, b);
     if (T.L.fields) landColor(T.L, x, y, pw, cosv, r, g, b);
   }
-  if (T.L.city) townGround(T.L, x, y, pw, r, g, b);
+  if (T.L.city && townGround(T.L, x, y, pw, r, g, b) && T.L.fields) {   // a highway through town
+    RoadHit R; roadNear(x, y, T.L.seed, R);
+    if (R.kind == 2 && R.d < 7.f) paintRoad(R, x, y, pw, T.L.seed, r, g, b);
+  }
   if (!T.trees) return;
   const float cs = T.cs; const int gi = (int)floorf(x / cs), gj = (int)floorf(y / cs);
-  // forest floor and the shade of the trees around
-  int standing = 0, any = 0;
-  for (int bb = -1; bb <= 1; bb++) for (int aa = -1; aa <= 1; aa++) { const unsigned char s = treeState(T, gi + aa, gj + bb); any += s != 0; standing += s == 1; }
+  // forest floor and the shade of the trees around (bare trees shade less)
+  int any = 0; float shade = 0;
+  for (int bb = -1; bb <= 1; bb++) for (int aa = -1; aa <= 1; aa++) {
+    const unsigned char s = treeState(T, gi + aa, gj + bb); any += s != 0;
+    if ((s & 3) == 1) shade += (s & TS_LEAFLESS) ? ((s & TS_LIMBLESS) ? 0.1f : 0.4f) : 1.f;
+  }
   if (any) { const float f = 0.55f * any / 9.f; r += f * (36 - r); g += f * (42 - g); b += f * (28 - b); }
-  const float sh = 1 - 0.06f * standing; r *= sh; g *= sh; b *= sh;
-  // broken trees lying on the ground: a pale broken trunk and the crown in a tangle near its top
+  const float sh = 1 - 0.06f * shade; r *= sh; g *= sh; b *= sh;
+  // broken trees lying on the ground: the trunk and the crown in a tangle near its top. Uprooted trees
+  // lie from their base; a snapped top lies beyond its stump
   const int R = (int)ceilf(1.3f * T.th / cs) + 1;
   for (int bb = -R; bb <= R; bb++) for (int aa = -R; aa <= R; aa++) {
-    if (treeState(T, gi + aa, gj + bb) != 2) continue;
+    const unsigned char s = treeState(T, gi + aa, gj + bb); const int form = s & 3;
+    if (form != 2 && form != 3) continue;
+    const long q = (long)(gj + bb - T.GJ0) * T.TW + (gi + aa - T.GI0);
+    if (T.tbt && T.tnow - T.tbt[q] < TFALL && T.tnow >= T.tbt[q]) continue;   // still falling
     const TreeGeom tg = treeGeom(gi + aa, gj + bb, cs, T.th, T.seed);
-    const float th = T.dir[(long)(gj + bb - T.GJ0) * T.TW + (gi + aa - T.GI0)];
-    const float ux = cosf(th), uy = sinf(th), L = 0.92f * tg.h;
-    const float rx = x - tg.x, ry = y - tg.y, al = rx * ux + ry * uy, ac = -rx * uy + ry * ux;   // along / across the trunk
+    const float th = T.dir[q];
+    const float hs = form == 3 ? snapHeight(gi + aa, gj + bb, T.seed, tg.h) : 0.f;
+    const float a0 = form == 3 ? 0.3f * hs : 0.f, L = 0.92f * (tg.h - hs);   // the lying piece: a0 .. a0 + L along the fall
+    const float ux = cosf(th), uy = sinf(th);
+    const float rx = x - tg.x, ry = y - tg.y, al = rx * ux + ry * uy - a0, ac = -rx * uy + ry * ux;   // along / across the trunk
     if (al < -1.5f || al > L + tg.rc) continue;
-    // crown: an elongated, ragged blob around the upper part of the trunk
-    const float cc = (al - (tg.zc + 0.1f * tg.h)) / (tg.rz * 1.1f), cw = ac / (tg.rc * 0.9f);
+    // crown: an elongated, ragged blob around the upper part of the trunk (thin and gray if it was bare)
+    const float ccen = fmaxf(tg.zc + 0.1f * tg.h - hs, 0.45f * L), clen = tg.rz * 1.1f * fminf(1.f, L / (1.4f * tg.rz) + 0.3f);
+    const float cc = (al - ccen) / clen, cw = ac / (tg.rc * 0.9f);
     const float rag = 0.75f + 0.5f * vnoise2(x * 0.9f, y * 0.9f, tg.conifer ? 77u : 91u);
     const float cd = cc * cc + cw * cw;
-    if (cd < rag) {
-      const float a = 0.92f * smooth01(rag, rag * 0.6f, cd);
-      const float cr0 = tg.conifer ? 38.f : 58.f, cg0 = tg.conifer ? 44.f : 52.f, cb0 = tg.conifer ? 28.f : 30.f;   // a dark tangle of branches and leaves
+    const bool bare = (s & TS_LEAFLESS) != 0;
+    if (cd < rag && !(s & TS_LIMBLESS)) {
+      const float a = (bare ? 0.45f : 0.92f) * smooth01(rag, rag * 0.6f, cd);
+      float cr0 = tg.conifer ? 38.f : 58.f, cg0 = tg.conifer ? 44.f : 52.f, cb0 = tg.conifer ? 28.f : 30.f;   // a dark tangle of branches and leaves
+      if (bare) { cr0 = 92; cg0 = 84; cb0 = 74; }
       const float v = 0.8f + 0.4f * hf(thash((uint32_t)(int)floorf(x * 1.5f), (uint32_t)(int)floorf(y * 1.5f), 5u));
       r += a * (cr0 * v - r); g += a * (cg0 * v - g); b += a * (cb0 * v - b);
     }
-    // trunk: pale wood where it snapped, anti-aliased to the pixel size
-    const float w = 0.022f * tg.h + 0.15f;
+    // trunk: bark, pale where it snapped, anti-aliased to the pixel size; the root plate of an uprooted tree
+    const float w = (0.022f * tg.h + 0.15f) * (form == 3 ? 0.8f : 1.f);
     if (al >= 0 && al <= L) {
       const float d = fabsf(ac), half = fmaxf(w, 0.5f * pw);
       if (d < half) {
         const float a = fminf(1.f, 2 * w / pw) * smooth01(half, half * 0.5f, d);
-        r += a * (150 - r); g += a * (136 - g); b += a * (112 - b);
+        const float pale = form == 3 && al < 1.2f ? 1.f : 0.12f + 0.2f * hf(thash((uint32_t)(gi + aa), (uint32_t)(gj + bb), 41u));
+        const float wr = 96 + pale * (200 - 96), wg = 84 + pale * (182 - 84), wb = 70 + pale * (140 - 70);
+        r += a * (wr - r); g += a * (wg - g); b += a * (wb - b);
       }
+    }
+    if (form == 2 && al > -1.5f && al < 0.6f) {   // the root plate: torn-up soil standing on edge, a pit beside it
+      const float d = sqrtf(al * al * 4.f + ac * ac), rp = 0.06f * tg.h + 0.6f;
+      if (d < rp) { const float a = smooth01(rp, rp * 0.7f, d) * 0.85f; r += a * (84 - r); g += a * (70 - g); b += a * (54 - b); }
     }
   }
 }
