@@ -100,11 +100,16 @@ prints plain text instead. After a run it goes back to the menu with the same se
     - from 1.5 times the limit, what still stands (stumps and limbless trunks) is **debarked**:
       pale, stripped wood, as in the most violent tornadoes.
     The damage movie counts the trees down and debarked.
-  - **Debris**: each broken tree throws up `tree_debris` pieces: leaves (light, slow to fall),
+  - **Debris**: each broken tree throws up `tree_debris` pieces (8 by default): leaves (light, slow to fall),
     bark, twigs and limbs (heavier, falling fast). A stripped tree throws leaves, a debarked one
     bark. The 3D wind carries them with inertia (heavy pieces lag the wind longer) and smooth
     turbulence, so they spread out along and across the path; they land, get picked up again
     by strong wind, and keep flying past the open sides (the ground goes on to the horizon).
+  - **Dust cloud**: where the wind near the ground passes 0.65 times `tree_break` it lifts dirt and
+    shredded material. The dust rides the model's 3D wind (so it swirls into the vortex and up its
+    core), settles, and thins out within a minute or so, quickly above 250 m. The fog and damage
+    movies show it as a see-through, billowing gray-brown cloud around the base of the vortex.
+    It is only for the movies (it doesn't change the winds), and needs `trees` or `city` on.
   - Trees under the domain can break; the forest around it is scenery to the horizon.
   - The model's winds are smooth averages over a grid cell, so `tree_break` is a bit lower
     than real trees need (20 m/s by default; 38 m/s in `translate` and `spindown`, whose
@@ -126,7 +131,7 @@ toward the edge. Streets run on a grid turned at a random angle for each town.
   roof shows the rooms below; a destroyed building is a heap of rubble with debris around.
 - In the movies the damage happens over time: a roof peels off from the windward edge over
   3 s, and a building comes down over 4 s, throwing pieces as it goes.
-- `city_debris` pieces (light insulation and shingles, boards, heavy beams) fly from each destroyed
+- `city_debris` pieces (12 by default: light insulation and shingles, boards, heavy beams) fly from each destroyed
   building, a third of that from a torn-off roof.
 - Towns have curbs, sidewalks, planting strips with street trees, lane lines, crosswalks and
   stop bars; highways run through them.
@@ -138,7 +143,7 @@ toward the edge. Streets run on a grid turned at a random angle for each town.
 Every run writes a restart file at the end, also when stopped with Ctrl+C:
 `..._restart_020m00s.vlr` (the time is in the name). With `rstfrq` set it also writes one
 every `rstfrq` seconds. A restart file holds everything about the run at that moment: the
-winds and fog, the fog patches, the trees and debris, the buildings and power poles, and the swath.
+winds and fog, the fog patches, the trees and debris, the buildings and power poles, the dust cloud, and the swath.
 Restart files made by older versions of VortexLab can't be read (the format changed).
 
 To continue a run, use **Continue a run from a restart file** in the menu (you can drag the

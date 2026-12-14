@@ -56,6 +56,7 @@ struct TerrainState {
   std::vector<float> px, py, pz, pvx, pvy, pvz, pvt, psz; std::vector<unsigned char> pst, pk;
   std::vector<unsigned char> bst;   // building states
   std::vector<float> plx, ply, pld; std::vector<unsigned char> pls;   // power poles: where, lean direction, state
+  std::vector<real> dust;   // the dust cloud (model grid)
 };
 
 // smooth noise with 4 octaves, 0..1 (where the forest patches are)
@@ -131,6 +132,9 @@ struct Terrain {
   float* btm = nullptr; float* bdir = nullptr; unsigned char* bfrom = nullptr;   // building damage animations
   // power poles along the paved country roads: where, line direction, lean direction, when hit; next on the line; state, state before
   long npl = 0; float *plx = nullptr, *ply = nullptr, *pla = nullptr, *pld = nullptr, *plt = nullptr; int* pln = nullptr; unsigned char *pls = nullptr, *plp = nullptr;
+  // the dust cloud: fine dirt and shredded material the strong wind lifts off the ground, as a light-extinction
+  // field on the model grid (per km), carried by the wind (semi-Lagrangian), settling and thinning out
+  real *dust = nullptr, *dust2 = nullptr; long ndust = 0;
   DebrisPool pool() const { DebrisPool d = { px, py, pz, pvx, pvy, pvz, pvt, psz, pst, pk, NP }; return d; }
 
   // tEnd: end of the run (s), for the ground the domain covers when it follows the storm
@@ -241,6 +245,9 @@ struct Terrain {
     px = dalloc<float>(NP); py = dalloc<float>(NP); pz = dalloc<float>(NP); pvx = dalloc<float>(NP); pvy = dalloc<float>(NP);
     pvz = dalloc<float>(NP); pvt = dalloc<float>(NP); psz = dalloc<float>(NP); pst = dalloc<unsigned char>(NP); pk = dalloc<unsigned char>(NP);
     cnt = dalloc<unsigned>(1);
+    ndust = (long)m.NX * m.NY * m.NZ; dust = dalloc<real>(ndust); dust2 = dalloc<real>(ndust);
+    { real* D = dust; pfor(ndust, LAMBDA(long q) { D[q] = 0; }); }
+    if (rs && rs->dust.size() == (size_t)ndust) to_dev(dust, rs->dust.data(), ndust);
     if (rs && rs->np == NP && rs->pst.size() == (size_t)NP) {
       to_dev(px, rs->px.data(), NP); to_dev(py, rs->py.data(), NP); to_dev(pz, rs->pz.data(), NP); to_dev(pvx, rs->pvx.data(), NP);
       to_dev(pvy, rs->pvy.data(), NP); to_dev(pvz, rs->pvz.data(), NP); to_dev(pvt, rs->pvt.data(), NP); to_dev(psz, rs->psz.data(), NP);
@@ -268,6 +275,7 @@ struct Terrain {
     if (tbase) { dfree(tbase); dfree(bown); dfree(bst); dfree(btm); dfree(bdir); dfree(bfrom); tbase = nullptr; bown = nullptr; bst = nullptr; nB = 0; }
     if (npl) { dfree(plx); dfree(ply); dfree(pla); dfree(pld); dfree(plt); dfree(pln); dfree(pls); dfree(plp); npl = 0; }
     dfree(st); dfree(dir); dfree(tbt); dfree(fown); dfree(px); dfree(py); dfree(pz); dfree(pvx); dfree(pvy); dfree(pvz); dfree(pvt); dfree(psz); dfree(pst); dfree(pk); dfree(cnt);
+    if (dust) { dfree(dust); dfree(dust2); dust = dust2 = nullptr; ndust = 0; }
     on = false;
   }
 
@@ -544,6 +552,38 @@ struct Terrain {
       if (z > Hm) { z = Hm; nvz = 0; }
       PX[s] = x; PY[s] = y; PZ[s] = z; PVX[s] = nvx; PVY[s] = nvy; PVZ[s] = nvz; PST[s] = ns;
     });
+    // the dust cloud: each cell takes the dust from where its air came from this step (the wind's path back,
+    // falling at 1 m/s); the wind near the ground lifts more where it passes 0.65 x tree_break, and the dust
+    // thins out within a minute or so (mixing into clear air), fast above 250 m where the coarse dirt falls out, and leaves
+    // through the open sides
+    if (dust) {
+      const real *D0 = dust, *ZC = m.zcen; real* D1 = dust2; const long nh = (long)NX * NY;
+      const float dxm = (float)m.dx, s0 = 0.65f * brk, eg = fminf(1.f, dt / 8.f);
+      pfor3(NX, NY, NZ, LAMBDA(int i, int j, int k, long q) {
+        const long rem = q - k * nh, r = k * nh + (long)j * NX;
+        const int ie = i + 1 < NX ? i + 1 : i, jn = j + 1 < NY ? j + 1 : j;
+        const float ua = 0.5f * (U[q] + U[r + ie]), va = 0.5f * (V[q] + V[k * nh + (long)jn * NX + i]), wa = 0.5f * (W[q] + W[q + nh]);
+        float gi = i - ua * dt / dxm, gj = j - va * dt / dxm, gk = zIndex(ZLC, (float)ZC[k] - (wa - 1.f) * dt, Hm);
+        gi = fminf(fmaxf(gi, 0.f), (float)(NX - 1)); gj = fminf(fmaxf(gj, 0.f), (float)(NY - 1)); gk = fminf(fmaxf(gk, 0.f), (float)(NZ - 1));
+        const int i0 = (int)gi, j0 = (int)gj, k0 = (int)gk, i1 = i0 + 1 < NX ? i0 + 1 : i0, j1 = j0 + 1 < NY ? j0 + 1 : j0, k1 = k0 + 1 < NZ ? k0 + 1 : k0;
+        const float a = gi - i0, b = gj - j0, c = gk - k0;
+        auto bil = [&](int kk) {
+          const real* L = D0 + kk * nh;
+          const float f0 = L[(long)j0 * NX + i0] + a * (L[(long)j0 * NX + i1] - L[(long)j0 * NX + i0]);
+          const float f1 = L[(long)j1 * NX + i0] + a * (L[(long)j1 * NX + i1] - L[(long)j1 * NX + i0]);
+          return f0 + b * (f1 - f0);
+        };
+        const float f0 = bil(k0);
+        float d = (f0 + c * (bil(k1) - f0)) * expf(-dt * (1.f / 60.f + fmaxf((float)ZC[k] - 250.f, 0.f) / 3000.f));
+        if (k == 0) {   // lifted off the ground by the ground-relative wind
+          const float ug = ua + um, vg = va + vm, e = sqrtf(ug * ug + vg * vg) / s0 - 1.f;
+          if (e > 0) d += 4.f * fminf(e, 1.f) * dt;
+        }
+        d *= 1.f - EG[rem] * eg;
+        D1[q] = d > 40.f ? 40.f : d;
+      });
+      dust2 = dust; dust = D1;
+    }
   }
 
   double treesDown() const {
@@ -583,6 +623,7 @@ struct Terrain {
     s.pst.resize(NP); s.pk.resize(NP); to_host(s.pst.data(), pst, NP); to_host(s.pk.data(), pk, NP);
     s.bst.resize(nB); if (nB) to_host(s.bst.data(), bst, nB);
     s.plx.resize(npl); s.ply.resize(npl); s.pld.resize(npl); s.pls.resize(npl);
+    s.dust.resize(ndust); if (ndust) to_host(s.dust.data(), dust, ndust);
     if (npl) { to_host(s.plx.data(), plx, npl); to_host(s.ply.data(), ply, npl); to_host(s.pld.data(), pld, npl); to_host(s.pls.data(), pls, npl); }
   }
 };

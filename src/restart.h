@@ -65,6 +65,7 @@ inline bool writeRestart(const std::string& path, const Params& p, const Model3D
     ok = ok && putv(f, ts.px) && putv(f, ts.py) && putv(f, ts.pz) && putv(f, ts.pvx) && putv(f, ts.pvy) && putv(f, ts.pvz);
     ok = ok && putv(f, ts.pvt) && putv(f, ts.psz) && putv(f, ts.pst) && putv(f, ts.pk) && putv(f, ts.bst);
     ok = ok && putv(f, ts.plx) && putv(f, ts.ply) && putv(f, ts.pld) && putv(f, ts.pls);
+    ok = ok && putv(f, ts.dust);
   }
   ok = ok && fwrite(END, 1, 6, f) == 6;
   ok = (fclose(f) == 0) && ok;
@@ -108,6 +109,7 @@ inline bool readRestart(const std::string& path, RestartFile& r, std::string& er
         !getv(f, ts.pvt) || !getv(f, ts.psz) || !getv(f, ts.pst) || !getv(f, ts.pk)) return fail("damaged (debris)");
     if (!getv(f, ts.bst)) return fail("damaged (buildings)");
     if (!getv(f, ts.plx) || !getv(f, ts.ply) || !getv(f, ts.pld) || !getv(f, ts.pls)) return fail("damaged (power poles)");
+    if (!getv(f, ts.dust)) return fail("damaged (dust)");
     if (ts.st.size() != (size_t)tw * th || ts.dir.size() != ts.st.size()) return fail("damaged (tree sizes)");
   }
   char e[6]; if (fread(e, 1, 6, f) != 6 || memcmp(e, END, 6) != 0) return fail("incomplete (the end is missing)");
