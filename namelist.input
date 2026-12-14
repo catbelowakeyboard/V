@@ -38,6 +38,9 @@
   usfc         = 8,             ! Background x-wind at the ground [m/s]  (CM1: iwnd)
   utop         = 8,             ! Background x-wind at the top [m/s]  (CM1: iwnd)
   follow_domain = 'on',          ! Domain follows the storm: the grid moves with the mean background wind: off on  (CM1: imove)
+  shear_dv     = 0,             ! Shear line: north-south line through the middle where the y-wind changes by this much (west of it -dv/2, east +dv/2; > 0 spins cyclonic, 0 = off) [m/s]
+  shear_width  = 0.3,           ! Shear line width (the wind change is spread over about this) [km]
+  shear_depth  = 1,             ! Shear line depth (fades out above; 0 = the whole depth) [km]
   irdamp       = 'off',         ! Rayleigh damping layer: off on  (CM1: irdamp)
   zd           = 1.6,           ! Damping starts at height [km]  (CM1: zd)
   rdalpha      = 0.003,         ! Damping rate [1/s]  (CM1: rdalpha)
