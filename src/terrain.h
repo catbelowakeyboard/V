@@ -55,17 +55,47 @@ HD inline void sfcWind(const real* U, const real* V, int NX, int NY, float idx, 
   vc = sampleStag(V, NX, NY, 1, xg * idx - 0.5f, yg * idx, 0) + vm;
 }
 
+// the debris pool on the device: put a piece in slot id (the oldest pieces are reused)
+struct DebrisPool {
+  float *x, *y, *z, *vx, *vy, *vz, *vt, *sz; unsigned char *st, *k; long NP;
+  HD void put(unsigned id, float px, float py, float pz, float pvx, float pvy, float pvz, float pvt, float psz, unsigned char kind) const {
+    const long s = (long)(id & (unsigned)(NP - 1));
+    x[s] = px; y[s] = py; z[s] = pz; vx[s] = pvx; vy[s] = pvy; vz[s] = pvz; vt[s] = pvt; sz[s] = psz; k[s] = kind; st[s] = 1;
+  }
+};
+// What a piece is, from two random numbers: its kind (0 leaves, 1 wood, 2 from buildings), fall speed (m/s)
+// and size (m). The fall speed sets how closely it follows the wind (response time vt / g): leaves and
+// insulation ride every gust and go far, boards and branches lag and come down sooner, beams and panels
+// barely follow it.
+//   what: 0 leaves, 1 a tree breaking (wood, some leaves if it had them), 2 bark, 3 from a building
+HD inline void pieceOf(int what, bool leafy, float r1, float r2, unsigned char& k, float& vt, float& sz) {
+  if (what == 0 || (what == 1 && leafy && r1 < 0.4f)) { k = 0; vt = 1.f + 2.f * r2; sz = 0.2f + 0.25f * r1; return; }
+  if (what == 2) { k = 1; vt = 3.f + 4.f * r2; sz = 0.3f + 0.4f * r1; return; }
+  if (what == 1) {
+    k = 1;
+    if (r1 < 0.7f) { vt = 4.f + 5.f * r2; sz = 0.5f + 0.7f * r2; }   // twigs
+    else { vt = 10.f + 10.f * r2; sz = 1.f + 2.2f * r2; }             // limbs
+    return;
+  }
+  k = 2;
+  if (r1 < 0.45f) { vt = 2.f + 4.f * r2; sz = 0.3f + 0.5f * r2; }      // insulation, paper, shingles
+  else if (r1 < 0.8f) { vt = 7.f + 7.f * r2; sz = 0.8f + 1.4f * r2; }  // boards and siding
+  else { vt = 14.f + 10.f * r2; sz = 1.6f + 2.4f * r2; }               // beams, roof panels
+}
+
 struct Terrain {
   static const long NP = 1L << 18;   // debris pool size (oldest pieces are reused)
   bool on = false;
   Params p;
   TerrainView view;
   int GI0 = 0, GJ0 = 0, TW = 0, TH = 0; double cs = 7; uint32_t seed = 1;
-  unsigned char* st = nullptr; float* dir = nullptr;
+  unsigned char* st = nullptr; float* dir = nullptr; float* tbt = nullptr; int* fown = nullptr;
   float *px = 0, *py = 0, *pz = 0, *pvx = 0, *pvy = 0, *pvz = 0, *pvt = 0, *psz = 0; unsigned char *pst = 0, *pk = 0; unsigned* cnt = 0;
   double nextCanopy = -1e30;
   // towns: per town cell the first entry of its lots (or -1); per entry its town cell and building state
   int* tbase = nullptr; int* bown = nullptr; unsigned char* bst = nullptr; long nB = 0, nBuild = 0;
+  float* btm = nullptr; float* bdir = nullptr; unsigned char* bfrom = nullptr;   // building damage animations
+  DebrisPool pool() const { DebrisPool d = { px, py, pz, pvx, pvy, pvz, pvt, psz, pst, pk, NP }; return d; }
 
   // tEnd: end of the run (s), for the ground the domain covers when it follows the storm
   void init(const Params& prm, Model3D& m, double tEnd, const TerrainState* rs = nullptr) {
@@ -106,6 +136,9 @@ struct Terrain {
       });
       if (rs && rs->bst.size() == (size_t)nB && nB) to_dev(bst, rs->bst.data(), nB);   // continuing: the damage stays
       nBuild = nB ? (long)reduce(nB, RSUM, LAMBDA(long e) { return (double)(BST[e] != 0); }) : 0;
+      btm = dalloc<float>(std::max(nB, 1L)); bdir = dalloc<float>(std::max(nB, 1L)); bfrom = dalloc<unsigned char>(std::max(nB, 1L));
+      { float* BT = btm; float* BD = bdir; unsigned char* BF = bfrom; pfor(std::max(nB, 1L), LAMBDA(long e) { BT[e] = -1e9f; BD[e] = 0; BF[e] = 0; }); }
+      L.btm = btm; L.bdir = bdir; L.bfrom = bfrom;
       m.bldg = true;
     }
     // where the forest is: everywhere, or patches from smooth noise, with the cover fraction asked for;
@@ -119,7 +152,8 @@ struct Terrain {
       std::sort(sm.begin(), sm.end());
       thr = sm[std::min((size_t)(sm.size() - 1), (size_t)((1 - p.tree_cover) * sm.size()))];
     }
-    st = dalloc<unsigned char>(nt); dir = dalloc<float>(nt);
+    st = dalloc<unsigned char>(nt); dir = dalloc<float>(nt); tbt = dalloc<float>(nt); fown = dalloc<int>(nt);
+    { float* TB = tbt; int* FO = fown; pfor(nt, LAMBDA(long q) { TB[q] = -1e9f; FO[q] = -1; }); }
     {
       const LandView LV = L; const int TW_ = TW, GI0_ = GI0, GJ0_ = GJ0; const uint32_t sd = seed;
       const float csf = (float)cs, th = (float)p.tree_height; unsigned char* ST = st; float* DIR = dir;
@@ -167,14 +201,14 @@ struct Terrain {
     nextCanopy = -1e30; canopyMap(m);
     view.trees = p.trees > 0.5; view.GI0 = GI0; view.GJ0 = GJ0; view.TW = TW; view.TH = TH; view.cs = (float)cs; view.th = (float)p.tree_height;
     view.hmax = (float)(1.25 * p.tree_height + 1);   // tallest crown top: 1.3 x height x 0.96
-    view.st = st; view.dir = dir;
+    view.st = st; view.dir = dir; view.tbt = tbt; view.fown = fown; view.tnow = view.L.tnow = (float)m.t;
     view.np = NP; view.px = px; view.py = py; view.pz = pz; view.psz = psz; view.pst = pst; view.pk = pk;
   }
 
   void release() {
     if (!on) return;
-    if (tbase) { dfree(tbase); dfree(bown); dfree(bst); tbase = nullptr; bown = nullptr; bst = nullptr; nB = 0; }
-    dfree(st); dfree(dir); dfree(px); dfree(py); dfree(pz); dfree(pvx); dfree(pvy); dfree(pvz); dfree(pvt); dfree(psz); dfree(pst); dfree(pk); dfree(cnt);
+    if (tbase) { dfree(tbase); dfree(bown); dfree(bst); dfree(btm); dfree(bdir); dfree(bfrom); tbase = nullptr; bown = nullptr; bst = nullptr; nB = 0; }
+    dfree(st); dfree(dir); dfree(tbt); dfree(fown); dfree(px); dfree(py); dfree(pz); dfree(pvx); dfree(pvy); dfree(pvz); dfree(pvt); dfree(psz); dfree(pst); dfree(pk); dfree(cnt);
     on = false;
   }
 
@@ -204,7 +238,10 @@ struct Terrain {
         const TreeGeom g = treeGeom(a + GI0_, b + GJ0_, csf, th, sd);
         if (g.x < x0 || g.x >= x0 + dx || g.y < y0 || g.y >= y0 + dx) continue;   // count each tree in one column
         const float ar = 3.14159f * g.rc * g.rc;
-        area += (s == 1 ? 1.f : 0.25f) * ar; if (s == 1) as += ar; else ab += ar;
+        // leafy crowns catch the wind; bare ones much less, stubbed poles and stumps hardly; trees on the ground a little
+        const int f = s & 3; const bool full = f == 1 && !(s & TS_LEAFLESS);
+        const float w = full ? 1.f : (f == 1 ? ((s & TS_LIMBLESS) ? 0.1f : 0.35f) : (f == 3 ? 0.08f : 0.25f));
+        area += w * ar; if (full) as += ar; else ab += ar;
       }
       CDA[q] = (real)(drag * fminf(area * ia, 1.f));
       // buildings whose middle is in this column: frontal area, footprint, height
@@ -246,27 +283,30 @@ struct Terrain {
     });
   }
 
-  // After each model step: break trees, throw up debris, move the debris
+  // After each model step: damage trees and buildings, throw up debris, move the debris
   void step(Model3D& m) {
     if (!on) return;
     canopyMap(m);
-    const int NX = m.NX, NY = m.NY, NZ = m.NZ, TW_ = TW, GI0_ = GI0, GJ0_ = GJ0; const uint32_t sd = seed;
-    const float dx = (float)m.dx, idx = (float)(1 / m.dx), Lx = (float)m.Lx, Ly = (float)m.Ly, Hm = (float)m.H;
+    const int NX = m.NX, NY = m.NY, NZ = m.NZ, TW_ = TW, TH_ = TH, GI0_ = GI0, GJ0_ = GJ0; const uint32_t sd = seed;
+    const float idx = (float)(1 / m.dx), Lx = (float)m.Lx, Ly = (float)m.Ly, Hm = (float)m.H;
     const float csf = (float)cs, th = (float)p.tree_height, sx = (float)(m.umove * m.t), sy = (float)(m.vmove * m.t);
     const float um = (float)m.umove, vm = (float)m.vmove, brk = (float)p.tree_break, dt = (float)m.dt, kt = (float)std::max(p.kconst, 1.0);
-    const int nd = (int)p.tree_debris; const long NP_ = NP; const uint32_t stepId = (uint32_t)m.nstep;
+    const float tnow = (float)m.t;
+    const int nd = (int)p.tree_debris; const uint32_t stepId = (uint32_t)m.nstep;
     const real *U = m.u, *V = m.v, *W = m.w, *EG = m.edge; const float *ZLC = m.zlutC, *ZLW = m.zlutW;
     const int sec = (int)floor(m.t); const bool gusts = p.tree_gusts > 0.5;
-    unsigned char* ST = st; float* DIR = dir; unsigned* CNT = cnt;
-    float *PX = px, *PY = py, *PZ = pz, *PVX = pvx, *PVY = pvy, *PVZ = pvz, *PVT = pvt, *PSZ = psz; unsigned char *PST = pst, *PK = pk;
-    (void)dx;
-    // only the trees under the domain now can break
+    unsigned char* ST = st; float* DIR = dir; float* TBT = tbt; int* FOWN = fown; unsigned* CNT = cnt;
+    const DebrisPool DP = pool();
+    view.tnow = view.L.tnow = tnow;
+    // trees under the domain now: stripped of their leaves at 0.7 x their strength, broken at their strength
+    // (uprooted, snapped, or left standing without limbs), debarked at 1.5 x. Trees outside the domain are scenery.
     const int ca = std::max(0, (int)floor(sx / cs) - GI0 - 1), cb = std::min(TW - 1, (int)floor((sx + m.Lx) / cs) - GI0 + 1);
     const int ra = std::max(0, (int)floor(sy / cs) - GJ0 - 1), rb = std::min(TH - 1, (int)floor((sy + m.Ly) / cs) - GJ0 + 1);
     const int sw = cb - ca + 1;
     if (sw > 0 && rb >= ra) pfor((long)sw * (rb - ra + 1), LAMBDA(long qq) {
       const int ci = ca + (int)(qq % sw), cj = ra + (int)(qq / sw); const long q = (long)cj * TW_ + ci;
-      if (ST[q] != 1) return;
+      const unsigned char s0 = ST[q]; const int form = s0 & 3;
+      if ((form != 1 && form != 3) || (s0 & TS_DEBARK)) return;
       const int gi = ci + GI0_, gj = cj + GJ0_;
       const TreeGeom g = treeGeom(gi, gj, csf, th, sd);
       const float xg = g.x - sx, yg = g.y - sy;
@@ -280,29 +320,62 @@ struct Terrain {
       const float spd = sqrtf(uc * uc + vc * vc);
       const float r = hf(thash((uint32_t)gi, (uint32_t)gj, sd ^ (0x2545f491u * (uint32_t)(sec + 1))));
       const float gust = gusts ? spd * (1.f + 0.4f / logf(fmaxf(g.h, 2.f)) * 2.4f * 2.5f * r * r) : spd;
-      if (gust < brk * g.strength) return;
-      ST[q] = 2;
-      DIR[q] = atan2f(vc, uc) + 0.6f * (hf(thash((uint32_t)gi, (uint32_t)gj, sd ^ 0x7f4a7c15u)) - 0.5f);
-      if (nd <= 0) return;
-      const unsigned base = atomic_add_u(CNT, (unsigned)nd);
-      for (int k = 0; k < nd; k++) {
-        const unsigned id = base + (unsigned)k; const long s = (long)(id & (unsigned)(NP_ - 1));
+      const float lim = brk * g.strength;
+      if (gust < 0.7f * lim) return;
+      const bool leafy = !(s0 & TS_LEAFLESS);
+      unsigned char s = s0; int nl = 0, nw = 0, nb = 0;   // leaves, wood and bark thrown up
+      if (form == 1 && !(s & TS_LIMBLESS) && gust >= lim) {   // it breaks
+        const int fate = treeFate(g.conifer, gi, gj, sd);
+        nw = nd - nd / 4;
+        if (fate == 1) s |= TS_LIMBLESS | TS_LEAFLESS;   // stands, its limbs torn off
+        else {
+          s = (unsigned char)((s & ~3) | fate);
+          const float d = atan2f(vc, uc) + 0.6f * (hf(thash((uint32_t)gi, (uint32_t)gj, sd ^ 0x7f4a7c15u)) - 0.5f);
+          DIR[q] = d; TBT[q] = tnow;
+          // the cells it falls over, so the renderer finds it while it falls
+          const float hs = fate == 3 ? snapHeight(gi, gj, sd, g.h) : 0.f, Lf = 0.3f * hs + g.h - hs + g.rc + csf;
+          const float ux = cosf(d), uy = sinf(d);
+          const int nA = (int)(Lf / (0.5f * csf)) + 1, nC = (int)(g.rc / csf) + 1;
+          for (int k = -1; k <= nA; k++) for (int c = -nC; c <= nC; c++) {
+            const float fx = g.x + ux * k * 0.5f * csf - uy * c * csf, fy = g.y + uy * k * 0.5f * csf + ux * c * csf;
+            const int a = (int)floorf(fx / csf) - GI0_, b = (int)floorf(fy / csf) - GJ0_;
+            if (a >= 0 && b >= 0 && a < TW_ && b < TH_) FOWN[(long)b * TW_ + a] = (int)q;
+          }
+        }
+      } else if (form == 1 && leafy) { s |= TS_LEAFLESS; nl = nd / 2; }   // stripped bare
+      const int f2 = s & 3;
+      if (gust >= 1.5f * lim && ((f2 == 1 && (s & TS_LIMBLESS)) || f2 == 3)) {   // what still stands loses its bark
+        s |= TS_DEBARK; nb = nd / 3;
+      }
+      if (s == s0) return;
+      ST[q] = s;
+      const unsigned tot = (unsigned)(nl + nw + nb); if (!tot) return;
+      const unsigned base = atomic_add_u(CNT, tot);
+      const float hs = f2 == 3 ? snapHeight(gi, gj, sd, g.h) : 0.8f * g.h;
+      for (unsigned k = 0; k < tot; k++) {
+        const unsigned id = base + k;
         const uint32_t r1 = thash(id, 17u, sd), r2 = thash(id, 29u, sd), r3 = thash(id, 43u, sd);
-        const float a = 6.2831853f * hf(r1), rr = g.rc * sqrtf(hf(r2));
-        const bool leaf = hf(r1 * 7u + 3u) < 0.65f;
-        PX[s] = g.x + rr * cosf(a); PY[s] = g.y + rr * sinf(a); PZ[s] = g.zc + 0.8f * g.rz * (2 * hf(r3) - 1);
-        PK[s] = leaf ? 0 : 1;
-        PVT[s] = leaf ? 0.8f + 1.7f * hf(r2 * 5u + 1u) : 3.f + 7.f * hf(r2 * 5u + 1u);   // fall speed (m/s)
-        PSZ[s] = leaf ? 0.3f + 0.3f * hf(r3 * 3u + 1u) : 0.8f + 1.8f * hf(r3 * 3u + 1u);  // size (m)
-        PVX[s] = uc; PVY[s] = vc; PVZ[s] = 3.f; PST[s] = 1;
+        const int what = (int)k < nl ? 0 : ((int)k < nl + nw ? 1 : 2);
+        unsigned char kind; float vt, sz; pieceOf(what, leafy, hf(r1 * 7u + 3u), hf(r2 * 5u + 1u), kind, vt, sz);
+        float x, y, z;
+        if (what == 2) { const float a = 6.2831853f * hf(r1); x = g.x + 0.4f * cosf(a); y = g.y + 0.4f * sinf(a); z = hs * hf(r3); }
+        else {
+          const float a = 6.2831853f * hf(r1), rr = g.rc * sqrtf(hf(r2));
+          x = g.x + rr * cosf(a); y = g.y + rr * sinf(a); z = g.zc + 0.8f * g.rz * (2 * hf(r3) - 1);
+        }
+        DP.put(id, x, y, z, 0.35f * uc, 0.35f * vc, 1.f + 2.f * hf(r3 * 3u + 2u), vt, sz, kind);
       }
     });
-    // buildings under the domain now: the roof goes at city_break (x strength), the building at 1.7 x that
+    // buildings under the domain now: the roof goes at city_break (x strength), the building at 1.7 x that.
+    // Damage takes a few seconds: the roof peels off from the windward edge (BPEEL), a destroyed building
+    // comes down (BCOLL), and the pieces fly off from where it is happening, step by step.
     if (nB > 0) {
-      const LandView LV = view.L; const int* OWN = bown; unsigned char* BST = bst;
+      const LandView LV = view.L; const int* OWN = bown; unsigned char* BST = bst; float* BTM = btm; float* BDIR = bdir; unsigned char* BFR = bfrom;
       const float cbk = (float)p.city_break; const int ndb = (int)p.city_debris;
       pfor(nB, LAMBDA(long e) {
-        const unsigned char s0 = BST[e]; if (s0 == 0 || s0 == 3) return;
+        const unsigned char s0 = BST[e]; if (s0 == 0) return;
+        const float tau0 = tnow - BTM[e];
+        if (s0 == 3 && !(tau0 >= 0 && tau0 < BCOLL)) return;
         const int q = OWN[e]; const int ti = q % LV.TNW + LV.TI0, tj = q / LV.TNW + LV.TJ0;
         Town T; townAt(LV.TC, LV.seed, ti, tj, T);
         const long loc = e - LV.tbase[q]; const int w2 = 2 * T.n, Li = (int)(loc % w2) - T.n, Lj = (int)(loc / w2) - T.n;
@@ -316,71 +389,91 @@ struct Terrain {
         if (EG[(long)jj * NX + ii] > 0.5f) return;
         const float hz = fminf(B.hr, 60.f), kz = zIndex(ZLC, hz, Hm);
         const float uc = sampleStag(U, NX, NY, NZ, xg * idx, yg * idx - 0.5f, kz) + um, vc = sampleStag(V, NX, NY, NZ, xg * idx - 0.5f, yg * idx, kz) + vm;
-        const float spd = sqrtf(uc * uc + vc * vc);
-        const float r = hf(thash((uint32_t)e, 0x6b43a9b5u, sd ^ (0x2545f491u * (uint32_t)(sec + 1))));
-        const float gust = gusts ? spd * (1.f + 0.4f / logf(fmaxf(hz, 2.f)) * 2.4f * 2.5f * r * r) : spd;
-        const float lim = cbk * B.strength;
         unsigned char ns = s0;
-        if (gust >= 1.7f * lim) ns = 3; else if (gust >= lim) ns = 2;
-        if (ns == s0) return;
-        BST[e] = ns;
-        // debris: shingles and boards from the roof, then everything
-        const int nd = ns == 3 ? ndb - (s0 == 2 ? ndb / 3 : 0) : ndb / 3;
-        if (nd <= 0) return;
-        const unsigned base = atomic_add_u(CNT, (unsigned)nd);
-        for (int k = 0; k < nd; k++) {
-          const unsigned id = base + (unsigned)k; const long s = (long)(id & (unsigned)(NP_ - 1));
+        if (s0 != 3) {
+          const float spd = sqrtf(uc * uc + vc * vc);
+          const float r = hf(thash((uint32_t)e, 0x6b43a9b5u, sd ^ (0x2545f491u * (uint32_t)(sec + 1))));
+          const float gust = gusts ? spd * (1.f + 0.4f / logf(fmaxf(hz, 2.f)) * 2.4f * 2.5f * r * r) : spd;
+          const float lim = cbk * B.strength;
+          if (gust >= 1.7f * lim) ns = 3; else if (gust >= lim) ns = 2;
+          if (ns < s0) ns = s0;
+        }
+        float t0 = BTM[e]; unsigned char from = BFR[e]; float wd = BDIR[e];
+        if (ns != s0) { BST[e] = ns; t0 = BTM[e] = tnow; from = BFR[e] = s0; wd = BDIR[e] = atan2f(vc, uc); }
+        const float Ta = ns == 3 ? BCOLL : BPEEL, tau = tnow - t0;
+        if (!(tau >= 0 && tau < Ta)) return;
+        // this step's share of the pieces: shingles and boards from the roof, then everything
+        const int total = ns == 3 ? ndb - (from == 2 ? ndb / 3 : 0) : ndb / 3;
+        const int n = (int)floorf(total * fminf(dt, Ta - tau) / Ta + hf(thash((uint32_t)e, stepId, sd ^ 0x31415u)));
+        if (n <= 0) return;
+        const unsigned base = atomic_add_u(CNT, (unsigned)n);
+        const float wx = cosf(wd), wy = sinf(wd), wu = T.ca * wx + T.sa * wy, wv = -T.sa * wx + T.ca * wy;
+        const float ext = B.hu * fabsf(wu) + B.hv * fabsf(wv), f = tau / Ta;
+        Bldg Bn = B; damaged(Bn, from);
+        const float ztop = Bn.hr + (1.2f - Bn.hr) * f * f;   // a collapsing building's top, coming down
+        for (int k = 0; k < n; k++) {
+          const unsigned id = base + (unsigned)k;
           const uint32_t r1 = thash(id, 53u, sd), r2 = thash(id, 59u, sd), r3 = thash(id, 61u, sd);
-          float pxp, pyp; fromTown(T, B.bu + B.hu * (2 * hf(r1) - 1), B.bv + B.hv * (2 * hf(r1 * 3u + 1u) - 1), pxp, pyp);
-          PX[s] = pxp; PY[s] = pyp;
-          PZ[s] = ns == 2 ? B.hw + (B.hr - B.hw + 0.5f) * hf(r3) : B.hr * hf(r3) + 0.5f;
-          const bool light = hf(r2) < 0.45f;   // shingles, insulation, paper; or boards and beams
-          PK[s] = 2;
-          PVT[s] = light ? 1.5f + 2.5f * hf(r2 * 5u + 1u) : 5.f + 8.f * hf(r2 * 5u + 1u);
-          PSZ[s] = light ? 0.3f + 0.4f * hf(r3 * 3u + 1u) : 0.8f + 2.2f * hf(r3 * 3u + 1u);
-          PVX[s] = uc; PVY[s] = vc; PVZ[s] = 3.f; PST[s] = 1;
+          float pu = B.hu * (2 * hf(r1) - 1), pv = B.hv * (2 * hf(r1 * 3u + 1u) - 1), pz;
+          if (ns == 2) {   // along the peel line, moving downwind across the roof
+            const float sh = (-1 + 2 * f) * ext - (pu * wu + pv * wv);
+            pu = fminf(fmaxf(pu + sh * wu, -B.hu), B.hu); pv = fminf(fmaxf(pv + sh * wv, -B.hv), B.hv);
+            pz = B.hw + (B.hr - B.hw + 0.4f) * hf(r3);
+          } else pz = 0.5f + fmaxf(ztop - 0.5f, 0.5f) * hf(r3);
+          float pxp, pyp; fromTown(T, B.bu + pu, B.bv + pv, pxp, pyp);
+          unsigned char kind; float vt, sz; pieceOf(3, false, hf(r2), hf(r2 * 5u + 1u), kind, vt, sz);
+          DP.put(id, pxp, pyp, pz, 0.25f * uc, 0.25f * vc, 2.f + 3.f * hf(r3 * 3u + 1u), vt, sz, kind);
         }
       });
     }
+    // the pieces in the air: they lag the wind by their response time (vt / g) and fall at vt; each also
+    // feels its own slowly changing gusts (the eddies of the model's turbulence, ~4 s long), so they swirl
+    // smoothly instead of jittering. Out of the domain they ride the wind at its edge until they land or
+    // are 2 km away. On the ground, strong wind picks them up again now and then.
+    const float TL = 4.f, sig = fminf(sqrtf(kt / TL), 6.f) * 3.4f;
+    unsigned char *PST = pst; float *PX = px, *PY = py, *PZ = pz, *PVX = pvx, *PVY = pvy, *PVZ = pvz, *PVT = pvt;
     pfor(NP, LAMBDA(long s) {
       const unsigned char stt = PST[s]; if (!stt) return;
       float x = PX[s], y = PY[s], z = PZ[s];
       const float xg = x - sx, yg = y - sy;
       const bool inside = xg >= 0 && yg >= 0 && xg < Lx && yg < Ly;
-      if (stt == 2) {   // lying on the ground: strong wind picks it up again now and then
+      if (stt == 2) {   // lying on the ground
         if (!inside) return;
         float uc, vc; sfcWind(U, V, NX, NY, idx, um, vm, xg, yg, uc, vc);
         const float spd = sqrtf(uc * uc + vc * vc);
         if (spd < 0.7f * brk || hf(thash((uint32_t)s, stepId, sd ^ 0x1b873593u)) > 0.4f * dt) return;
-        PST[s] = 1; PVX[s] = uc; PVY[s] = vc; PVZ[s] = 0.3f * spd; PZ[s] = 0.5f;
+        PST[s] = 1; PVX[s] = 0.3f * uc; PVY[s] = 0.3f * vc; PVZ[s] = 0.15f * spd; PZ[s] = 0.5f;
         return;
       }
-      if (!inside) { PST[s] = 0; return; }   // gone with the wind
+      const float out = fmaxf(fmaxf(-xg, xg - Lx), fmaxf(-yg, yg - Ly));
+      if (out > 2000.f) { PST[s] = 0; return; }   // gone with the wind
+      const float xs = fminf(fmaxf(xg, 0.f), Lx - 1.f), ys = fminf(fmaxf(yg, 0.f), Ly - 1.f);
       const float kc = zIndex(ZLC, z, Hm), kw = zIndex(ZLW, z, Hm);   // stretched levels
-      const float ua = sampleStag(U, NX, NY, NZ, xg * idx, yg * idx - 0.5f, kc) + um;
-      const float va = sampleStag(V, NX, NY, NZ, xg * idx - 0.5f, yg * idx, kc) + vm;
-      const float wa = sampleStag(W, NX, NY, NZ + 1, xg * idx - 0.5f, yg * idx - 0.5f, kw);
+      float ua = sampleStag(U, NX, NY, NZ, xs * idx, ys * idx - 0.5f, kc) + um;
+      float va = sampleStag(V, NX, NY, NZ, xs * idx - 0.5f, ys * idx, kc) + vm;
+      float wa = sampleStag(W, NX, NY, NZ + 1, xs * idx - 0.5f, ys * idx - 0.5f, kw) * (out > 0 ? expf(-out / 300.f) : 1.f);
+      const float ph = (float)(s & 8191) * 1.37f, tl = tnow / TL;
+      ua += sig * (vnoise2(tl, ph, sd ^ 0x101u) - 0.5f); va += sig * (vnoise2(tl, ph, sd ^ 0x202u) - 0.5f); wa += 0.5f * sig * (vnoise2(tl, ph, sd ^ 0x303u) - 0.5f);
       // inertia: the velocity relaxes to the wind (+ fall speed) with response time vt/g (exact for any dt)
       const float vt = PVT[s], e = expf(-dt * 9.81f / vt), wt = wa - vt;
       const float vx = ua + (PVX[s] - ua) * e, vy = va + (PVY[s] - va) * e, vz = wt + (PVZ[s] - wt) * e;
-      // turbulent wobble (random walk with the eddy viscosity)
-      const uint32_t h = thash((uint32_t)s, stepId, sd);
-      const float sg = sqrtf(2 * kt * dt) * 2.f;
-      x += vx * dt + sg * (hf(h) + hf(h * 3u + 1u) - 1.f);
-      y += vy * dt + sg * (hf(h * 5u + 2u) + hf(h * 7u + 3u) - 1.f);
-      z += vz * dt + 0.5f * sg * (hf(h * 11u + 4u) + hf(h * 13u + 5u) - 1.f);
+      x += vx * dt; y += vy * dt; z += vz * dt;
       float nvx = vx, nvy = vy, nvz = vz; unsigned char ns = 1;
       if (z <= 0) { z = 0; nvx = nvy = nvz = 0; ns = 2; }
       if (z > Hm) { z = Hm; nvz = 0; }
       PX[s] = x; PY[s] = y; PZ[s] = z; PVX[s] = nvx; PVY[s] = nvy; PVZ[s] = nvz; PST[s] = ns;
-      (void)PSZ; (void)PK;
     });
   }
 
   double treesDown() const {
     if (!on) return 0;
     const unsigned char* ST = st;
-    return reduce((long)TW * TH, RSUM, LAMBDA(long q) { return (double)(ST[q] == 2); });
+    return reduce((long)TW * TH, RSUM, LAMBDA(long q) { return (double)((ST[q] & 3) >= 2); });
+  }
+  double treesDebarked() const {
+    if (!on) return 0;
+    const unsigned char* ST = st;
+    return reduce((long)TW * TH, RSUM, LAMBDA(long q) { return (double)((ST[q] & TS_DEBARK) != 0); });
   }
   double debrisFlying() const {
     if (!on) return 0;

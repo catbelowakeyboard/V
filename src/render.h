@@ -88,13 +88,15 @@ struct FogRenderer {
         const float tgr = dzr < 0 ? -oz / dzr : 1e30f;
         float cr_, cg_, cb_, tr_, tg_, tb_;
         const float tbl = traceBuildings(TV.L, ox + fsx, oy + fsy, oz, dxr, dyr, dzr, tgr, pang, cr_, cg_, cb_);
-        const float tt = traceTrees(TV, ox + fsx, oy + fsy, oz, dxr, dyr, dzr, tbl, tr_, tg_, tb_);
+        Haze hz;   // bare twigs and thin limbs in front
+        const float tt = traceTrees(TV, ox + fsx, oy + fsy, oz, dxr, dyr, dzr, tbl, pang, tr_, tg_, tb_, hz);
         if (tt < tbl) { tOpaque = tt; cr_ = tr_; cg_ = tg_; cb_ = tb_; }
         else if (tbl < tgr) tOpaque = tbl;
         else if (dzr < 0) {
           tOpaque = tgr;
           groundColor(TV, ox + tgr * dxr + fsx, oy + tgr * dyr + fsy, tgr * pang / sqrtf(-dzr), -dzr, cr_, cg_, cb_);
         }
+        if (hz.a > 0 && tOpaque < 1e29f) { cr_ = hz.r + (1 - hz.a) * cr_; cg_ = hz.g + (1 - hz.a) * cg_; cb_ = hz.b + (1 - hz.a) * cb_; }
         if (tOpaque < 1e29f) {
           const float fade = expf(-tOpaque / 10000.f);   // stormy haze
           br = hr + fade * (cr_ - hr); bg = hg + fade * (cg_ - hg); bb = hb + fade * (cb_ - hb);
@@ -191,7 +193,7 @@ struct FogRenderer {
     // debris: dark specks (a disc when close), hidden behind trees, the ground and thick fog
     if (ter && TV.np > 0) {
       const float* PX = TV.px; const float* PY = TV.py; const float* PZ = TV.pz; const float* PS = TV.psz;
-      const unsigned char* PST = TV.pst; const unsigned char* PK = TV.pk;
+      const unsigned char* PST = TV.pst; const unsigned char* PK = TV.pk; const float tnow_ = TV.tnow;
       pfor(TV.np, LAMBDA(long s) {
         const unsigned char stt = PST[s]; if (!stt) return;
         const float rx = PX[s] - fsx - ox, ry = PY[s] - fsy - oy, rz = PZ[s] + (stt == 2 ? 0.3f : 0.f) - oz;
@@ -199,7 +201,10 @@ struct FogRenderer {
         const float su = (rx * rx_ + ry * ry_) / (dep * thf * asp), sv = (rx * ux + ry * uy + rz * uz) / (dep * thf);
         const float pxf = (su + 1) * 0.5f * W_, pyf = (1 - sv) * 0.5f * H_;
         if (pxf < 0 || pyf < 0 || pxf >= W_ || pyf >= H_) return;
-        const float dist = sqrtf(rx * rx + ry * ry + rz * rz), pw = dist * pang, rad = 0.5f * PS[s] / pw;
+        // flying pieces tumble: their outline grows and shrinks as they turn
+        const uint32_t hq = thash((uint32_t)s, 11u, 5u);
+        const float tum = stt == 1 ? 0.35f + 0.65f * fabsf(sinf(tnow_ * (2.f + 6.f * hf(hq)) + 6.2831853f * hf(hq * 3u + 1u))) : 1.f;
+        const float dist = sqrtf(rx * rx + ry * ry + rz * rz), pw = dist * pang, rad = 0.5f * PS[s] * tum / pw;
         const float a = fminf(1.f, fmaxf(2 * rad, stt == 2 ? 0.12f : 0.22f)) * (stt == 2 ? 0.7f : 0.9f);
         float cR = PK[s] ? 52.f : 66.f, cG = PK[s] ? 43.f : 64.f, cB = PK[s] ? 35.f : 40.f;   // branches, leaves
         if (PK[s] == 2) {   // from buildings: wood, shingles, siding and insulation
