@@ -266,6 +266,8 @@ struct Terrain {
     view.trees = p.trees > 0.5; view.GI0 = GI0; view.GJ0 = GJ0; view.TW = TW; view.TH = TH; view.cs = (float)cs; view.th = (float)p.tree_height;
     view.hmax = (float)(1.25 * p.tree_height + 1);   // tallest crown top: 1.3 x height x 0.96
     view.st = st; view.dir = dir; view.tbt = tbt; view.fown = fown; view.tnow = view.L.tnow = (float)m.t;
+    view.flashes = p.power_flashes > 0.5; view.fdur = (float)std::max(1.5, 4 * p.movie_frq); view.fstep = (float)std::max(0.12, p.movie_frq);
+    view.nB = nB; view.bown = bown;
     view.npl = npl; view.plx = plx; view.ply = ply; view.pla = pla; view.pld = pld; view.plt = plt; view.pln = pln; view.pls = pls; view.plp = plp;
     view.np = NP; view.px = px; view.py = py; view.pz = pz; view.psz = psz; view.pst = pst; view.pk = pk;
   }
@@ -370,7 +372,9 @@ struct Terrain {
     const int ca = std::max(0, (int)floor(sx / cs) - GI0 - 1), cb = std::min(TW - 1, (int)floor((sx + m.Lx) / cs) - GI0 + 1);
     const int ra = std::max(0, (int)floor(sy / cs) - GJ0 - 1), rb = std::min(TH - 1, (int)floor((sy + m.Ly) / cs) - GJ0 + 1);
     const int sw = cb - ca + 1;
-    if (sw > 0 && rb >= ra) pfor((long)sw * (rb - ra + 1), LAMBDA(long qq) {
+    // no damage until damage_delay into the run: the vortex starts at full strength, so this lets it settle first
+    const bool dmg = m.t >= p.damage_delay;
+    if (dmg && sw > 0 && rb >= ra) pfor((long)sw * (rb - ra + 1), LAMBDA(long qq) {
       const int ci = ca + (int)(qq % sw), cj = ra + (int)(qq / sw); const long q = (long)cj * TW_ + ci;
       const unsigned char s0 = ST[q]; const int form = s0 & 3;
       if ((form != 1 && form != 3) || (s0 & TS_DEBARK)) return;
@@ -436,7 +440,7 @@ struct Terrain {
     // buildings under the domain now: the roof goes at city_break (x strength), the building at 1.7 x that.
     // Damage takes a few seconds: the roof peels off from the windward edge (BPEEL), a destroyed building
     // comes down (BCOLL), and the pieces fly off from where it is happening, step by step.
-    if (nB > 0) {
+    if (dmg && nB > 0) {
       const LandView LV = view.L; const int* OWN = bown; unsigned char* BST = bst; float* BTM = btm; float* BDIR = bdir; unsigned char* BFR = bfrom;
       const float cbk = (float)p.city_break; const int ndb = (int)p.city_debris;
       pfor(nB, LAMBDA(long e) {
@@ -494,7 +498,7 @@ struct Terrain {
       });
     }
     // power poles: lean over at 1.25 x tree_break (x their strength) at 9 m, go down at 1.4 x
-    if (npl > 0) {
+    if (dmg && npl > 0) {
       const float *PLX = plx, *PLY = ply; float *PLD = pld, *PLT = plt; unsigned char *PLS = pls, *PLP = plp;
       pfor(npl, LAMBDA(long k) {
         const unsigned char s0 = PLS[k]; if (s0 == 2) return;

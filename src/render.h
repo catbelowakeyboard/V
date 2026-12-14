@@ -87,6 +87,14 @@ HD inline void poleGeom(const TerrainView& T, long k, float fsx, float fsy, floa
   lx = cx - 1.2f * ax; ly = cy - 1.2f * ay; lz = cz; rx = cx + 1.2f * ax; ry = cy + 1.2f * ay; rz = cz;
 }
 
+// a power flash's brightness tau seconds after the lines were hit (0: dark): a few random bursts that fade out
+HD inline float flashLevel(const TerrainView& T, float tau, uint32_t id) {
+  if (tau < 0 || tau >= T.fdur) return 0.f;
+  const int n = (int)floorf(tau / T.fstep);
+  const float r = hf(thash(id, (uint32_t)n, T.seed ^ 0xf1a5u)), env = sqrtf(1 - tau / T.fdur);
+  return n == 0 ? 1.f : (r > 0.45f ? env * (0.55f + 0.45f * hf(thash(id, (uint32_t)n, 77u))) : 0.08f * env);
+}
+
 struct FogRenderer {
 #if VL_GPU || defined(VL_HIRES)
   static constexpr int W = 1920, H = 1080;
@@ -99,7 +107,12 @@ struct FogRenderer {
   const float* zlut = nullptr;             // height -> fractional level index (stretched levels); null: even levels                  // per pixel: how far the view reaches (opaque surface or thick fog), for the debris
   std::vector<unsigned char> host;
 
-  void init() { img = dalloc<unsigned char>((size_t)W * H * 3); depth = dalloc<float>((size_t)W * H); host.resize((size_t)W * H * 3); }
+  static constexpr int MAXFL = 48;          // power flashes drawn at once
+  float* fl = nullptr; unsigned* fn = nullptr;
+  void init() {
+    img = dalloc<unsigned char>((size_t)W * H * 3); depth = dalloc<float>((size_t)W * H); host.resize((size_t)W * H * 3);
+    fl = dalloc<float>(4 * MAXFL); fn = dalloc<unsigned>(1);
+  }
   void release() { dfree(img); dfree(depth); }
 
   // fog: NZ levels of NY*NX cell-centered values (0..1), or with vort the vertical vorticity (1/s), full
@@ -321,6 +334,55 @@ struct FogRenderer {
           o[0] = (unsigned char)(o[0] + a * (cR - o[0])); o[1] = (unsigned char)(o[1] + a * (cG - o[1])); o[2] = (unsigned char)(o[2] + a * (cB - o[2]));
         }
       });
+    }
+    // power flashes: where lines are being hit right now, a blue-green arc lights the storm around it
+    if (ter && TV.flashes) {
+      unsigned zero = 0; to_dev(fn, &zero, 1);
+      float* FL = fl; unsigned* FN = fn; const int MX = MAXFL; const float tnf = TV.tnow;
+      if (TV.npl > 0) pfor(TV.npl, LAMBDA(long k) {   // poles going down (half of them spark), or leaning (one in five)
+        const int st = TV.pls[k]; if (st == 0) return;
+        if (hf(thash((uint32_t)k, 31u, TV.seed)) > (st == 2 ? 0.5f : 0.2f)) return;
+        const float lv = flashLevel(TV, tnf - TV.plt[k], (uint32_t)k); if (lv <= 0) return;
+        float bx, by, tx, ty, tz, lx, ly, lz, rx, ry, rz; poleGeom(TV, k, fsx, fsy, bx, by, tx, ty, tz, lx, ly, lz, rx, ry, rz);
+        const unsigned i = atomic_add_u(FN, 1u); if (i >= (unsigned)MX) return;
+        FL[4 * i] = 0.5f * (lx + rx); FL[4 * i + 1] = 0.5f * (ly + ry); FL[4 * i + 2] = fmaxf(lz, 1.f); FL[4 * i + 3] = lv;
+      });
+      if (TV.nB > 0 && TV.bown && TV.L.btm) pfor(TV.nB, LAMBDA(long e) {   // town buildings hit: their lines and transformer (one in eight)
+        const float tau = tnf - TV.L.btm[e]; if (tau < 0 || tau >= TV.fdur) return;
+        if (hf(thash((uint32_t)e, 41u, TV.seed)) > 0.125f) return;
+        const float lv = flashLevel(TV, tau, (uint32_t)e + 0x9e3779b9u); if (lv <= 0) return;
+        const LandView& L = TV.L; const int cell = TV.bown[e], a = cell % L.TNW, b = cell / L.TNW;
+        Town Tn; if (!townAt(L.TC, L.seed, a + L.TI0, b + L.TJ0, Tn)) return;
+        const long loc = e - L.tbase[cell]; const int Li = (int)(loc % (2 * Tn.n)) - Tn.n, Lj = (int)(loc / (2 * Tn.n)) - Tn.n;
+        float x, y; fromTown(Tn, (Li + 0.95f) * Tn.lu, (Lj + 0.5f) * Tn.lv, x, y);   // a pole by the street side of the lot
+        const unsigned i = atomic_add_u(FN, 1u); if (i >= (unsigned)MX) return;
+        FL[4 * i] = x - fsx; FL[4 * i + 1] = y - fsy; FL[4 * i + 2] = 8.f; FL[4 * i + 3] = lv;
+      });
+      unsigned nfl = 0; to_host(&nfl, fn, 1); if (nfl > (unsigned)MAXFL) nfl = MAXFL;
+      if (nfl > 0) {
+        const Proj P = { ox, oy, oz, fx, fy, fz, rx_, ry_, ux, uy, uz, thf, asp, pang, W_, H_ };
+        const int nf = (int)nfl;
+        pfor((long)W_ * H_, LAMBDA(long q) {
+          const float pxp = (float)(q % W_) + 0.5f, pyp = (float)(q / W_) + 0.5f;
+          float halo = 0, glob = 0, core = 0;
+          for (int f = 0; f < nf; f++) {
+            float X, Y, D; if (!project(P, FL[4 * f], FL[4 * f + 1], FL[4 * f + 2], X, Y, D)) continue;
+            const float lv = FL[4 * f + 3], rc = fmaxf(1.5f, 3.f / (D * P.pang)), rh = fmaxf(14.f, 90.f / (D * P.pang));
+            const float ddx = pxp - X, ddy = pyp - Y, r2 = ddx * ddx + ddy * ddy;
+            // the arc itself shows only where nothing nearer hides it; its glow lights the air all around
+            const int cx = (int)X, cy = (int)Y;
+            const bool seen = cx >= 0 && cy >= 0 && cx < P.W && cy < P.H && DEP[(long)cy * P.W + cx] >= D * 0.98f - 3.f;
+            if (seen) core += lv * 1.6f * expf(-r2 / (rc * rc));
+            halo += lv * (seen ? 0.9f : 0.4f) / (1.f + r2 / (rh * rh)); glob += 0.012f * lv;
+          }
+          // many flashes at once light the storm more, but never wash it out
+          const float add = 0.6f * (1 - expf(-halo)) + fminf(glob, 0.08f); core = fminf(core, 1.2f);
+          if (add <= 0.002f && core <= 0.002f) return;
+          unsigned char* o = out + q * 3;
+          const float r = o[0] + add * 70.f + core * 215.f, g = o[1] + add * 175.f + core * 240.f, b = o[2] + add * 255.f + core * 255.f;
+          o[0] = (unsigned char)fminf(r, 255.f); o[1] = (unsigned char)fminf(g, 255.f); o[2] = (unsigned char)fminf(b, 255.f);
+        });
+      }
     }
     to_host(host.data(), img, host.size());
     return host.data();
