@@ -33,7 +33,7 @@ struct Params {
   // warm bubble & noise
   double bub_dt = 0, bub_rh = 1, bub_rv = 1, bub_zc = 1, pert = 0.3, seed = 1;
   // ground fog
-  double edge = 0.1;
+  double sides = 0, edge = 0.1;
   double fog_mode = 1, fog_patches = 8, fog_patch_size = 0.2, fog_patch_life = 180;
   double fog_depth = 0.03, fog_time = 60, fog_top = 1.2;
   // terrain
@@ -60,7 +60,9 @@ inline const std::vector<ParamDef>& paramDefs() {
     { "ny", "Grid & domain", "Grid points in y", "ny", "", P_INT, &Params::ny, 8, 2048, {} },
     { "nz", "Grid & domain", "Grid points in height", "nz", "", P_INT, &Params::nz, 4, 1024, {} },
     { "L", "Grid & domain", "Domain width in x (dy = dx, so y width = L*ny/nx)", "nx*dx", "km", P_REAL, &Params::L, 0.1, 500, {} },
-    { "edge", "Grid & domain", "Open sides: width of the edge zone where the storm's flow fades out as it leaves (fraction of domain width; 0 = wrap around)", "", "", P_REAL, &Params::edge, 0, 0.45, {} },
+    { "sides", "Grid & domain", "Sides of the domain: open (flow leaves and enters freely) or wrap (what leaves one side comes back in the other)", "", "", P_CHOICE, &Params::sides, 0, 1,
+      { { "open", "Open: outflow leaves, inflow comes in" }, { "wrap", "Wrap around (periodic)" } } },
+    { "edge", "Grid & domain", "Wrap sides only: width of the edge zone where the storm's flow fades out before it wraps around (fraction of domain width; 0 = none)", "", "", P_REAL, &Params::edge, 0, 0.45, {} },
     { "H", "Grid & domain", "Domain depth", "nz*dz", "km", P_REAL, &Params::H, 0.1, 50, {} },
     { "dz_bot", "Grid & domain", "Lowest level thickness; levels grow to the top (0 = auto: 0.4 x H/nz; H/nz = even)", "str_bot", "m", P_REAL, &Params::dz_bot, 0, 10000, {} },
     { "timax", "Grid & domain", "Run length", "timax", "min", P_REAL, &Params::timax, 0.01, 100000, {} },

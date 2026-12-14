@@ -238,6 +238,10 @@ struct FogRenderer {
           const float f10 = L1[(long)j0 * NX + i0] + a * (L1[(long)j0 * NX + i1] - L1[(long)j0 * NX + i0]);
           const float f11 = L1[(long)j1 * NX + i0] + a * (L1[(long)j1 * NX + i1] - L1[(long)j1 * NX + i0]);
           float f = (f00 + b * (f01 - f00)) + c * ((f10 + b * (f11 - f10)) - (f00 + b * (f01 - f00)));
+          {   // fade out over the last 4% toward the sides, so the domain's edge is not a hard line in the picture
+            const float de = fminf(fminf(x, lx - x), fminf(y, ly - y)), fw = 0.04f * fminf(lx, ly);
+            if (de < fw) f *= smooth01(0.f, fw, de);
+          }
           if (DU) {   // the dust cloud: gray-brown, a little lighter higher up where the light reaches it
             const real* D0 = DU + k0 * nh; const real* D1 = DU + k1 * nh;
             const float e00 = D0[(long)j0 * NX + i0] + a * (D0[(long)j0 * NX + i1] - D0[(long)j0 * NX + i0]);
