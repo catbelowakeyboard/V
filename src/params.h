@@ -26,6 +26,7 @@ struct Params {
   double sgs = 0, kconst = 10, cs = 0.18, pr = 1, bbc = 2, cd = 0.01, z0 = 0.03;
   // environment
   double fcor = 0.006, n2 = 0, usfc = 0, utop = 0, follow_domain = 0, irdamp = 0, zd = 1.6, rdalpha = 0.003;
+  double shear_dv = 0, shear_width = 0.3, shear_depth = 1;   // horizontal shear line
   // updraft forcing
   double forcing = 1, fB = 0.5, frad = 0.4, fzc = 1.2, fdep = 1.6;
   // initial vortex
@@ -89,6 +90,9 @@ inline const std::vector<ParamDef>& paramDefs() {
     { "utop", "Environment", "Background x-wind at the top", "iwnd", "m/s", P_REAL, &Params::utop, -100, 100, {} },
     { "follow_domain", "Environment", "Domain follows the storm: the grid moves with the mean background wind", "imove", "", P_CHOICE, &Params::follow_domain, 0, 1,
       { { "off", "Off: the domain stays put" }, { "on", "On: the domain moves at (usfc + utop) / 2 in x, so a vortex carried by the wind stays in view" } } },
+    { "shear_dv", "Environment", "Shear line: north-south line through the middle where the y-wind changes by this much (west of it -dv/2, east +dv/2; > 0 spins cyclonic, 0 = off)", "", "m/s", P_REAL, &Params::shear_dv, -100, 100, {} },
+    { "shear_width", "Environment", "Shear line width (the wind change is spread over about this)", "", "km", P_REAL, &Params::shear_width, 0.01, 100, {} },
+    { "shear_depth", "Environment", "Shear line depth (fades out above; 0 = the whole depth)", "", "km", P_REAL, &Params::shear_depth, 0, 50, {} },
     { "irdamp", "Environment", "Rayleigh damping layer", "irdamp", "", P_CHOICE, &Params::irdamp, 0, 1,
       { { "off", "Off (irdamp=0)" }, { "on", "On (irdamp=1)" } } },
     { "zd", "Environment", "Damping starts at height", "zd", "km", P_REAL, &Params::zd, 0, 50, {} },

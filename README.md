@@ -198,6 +198,22 @@ and the height of the lowest level, so it stays right when you change the grid. 
 floor counts as rougher ground (and still has the canopy drag on top), broken trees in
 between. `z0 = 0` uses the fixed coefficient `cd` instead.
 
+## Shear line
+
+A forced updraft only spins up a vortex if there is spin around for it to gather and stretch.
+`fcor` gives it a little everywhere. A shear line gives it a strip of strong spin instead, the
+way landspouts and other non-supercell tornadoes form along wind-shift lines: with
+`shear_dv = 10`, the background wind blows 5 m/s from the north west of the line through the
+middle of the domain and 5 m/s from the south east of it. Positive values spin cyclonically
+(counterclockwise), negative ones anticyclonically. `shear_width` is how wide the change is
+(0.3 km), and `shear_depth` how deep the line reaches before fading out (1 km; 0 = the whole
+depth). With wrap-around sides, the wind turns back across the sides, inside the edge zone.
+
+With `preset = 'tornado'`, `fcor = 0` and `shear_dv = 10`, the updraft alone makes no vortex
+(1.2 m/s at the ground), but with the line it spins up to about 20 m/s in 15 minutes. A
+background x-wind (`usfc`, `utop`) carries the line across the domain; `follow_domain = 'on'`
+keeps it near the middle.
+
 ## Follow domain
 
 With `follow_domain = 'on'` the whole domain moves over the ground at the mean background

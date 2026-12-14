@@ -197,7 +197,7 @@ struct Model3D {
   real *u = 0, *v = 0, *w = 0, *b = 0, *tr = 0, *u1 = 0, *v1 = 0, *w1 = 0, *b1 = 0, *tr1 = 0;
   real *u2 = 0, *v2 = 0, *w2 = 0, *b2 = 0, *tr2 = 0, *su = 0, *sv = 0, *sw = 0, *sb = 0, *st = 0;
   real *uc = 0, *vc = 0, *wc = 0, *K = 0, *phi = 0, *bf = 0, *cpz = 0;
-  real *Ub = 0, *rdc = 0, *rdw = 0, *lamH = 0, *fogz = 0, *fogev = 0, *edge = 0, *fogxy = 0;
+  real *Ub = 0, *Vbg = 0, *rdc = 0, *rdw = 0, *lamH = 0, *fogz = 0, *fogev = 0, *edge = 0, *fogxy = 0;
   real *idzc = 0, *idzw = 0, *zcen = 0, *alz = 0, *auz = 0, *cdm = 0;   // 1/thickness at centers and w levels, center heights, tridiagonal, drag per column
   float *zlutC = 0, *zlutW = 0;                                        // height -> fractional level index (centers, w levels)
   std::vector<double> zcH, zwH, dzcH;                                  // the vertical grid (host)
@@ -248,7 +248,7 @@ struct Model3D {
     uc = dalloc<real>(n); vc = dalloc<real>(n); wc = dalloc<real>(n); K = dalloc<real>(n); phi = dalloc<real>(n);
     bf = dalloc<real>(nw); cpz = dalloc<real>(nq * NZ); ft = dalloc<cplx>(nq * NZ); lev = dalloc<float>(NZ + 1);
     fbuf = dalloc<float>(9 * n);
-    Ub = dalloc<real>(NZ); rdc = dalloc<real>(NZ); rdw = dalloc<real>(NZ + 1); lamH = dalloc<real>(nq);
+    Ub = dalloc<real>(NZ); Vbg = dalloc<real>((long)NZ * NX); rdc = dalloc<real>(NZ); rdw = dalloc<real>(NZ + 1); lamH = dalloc<real>(nq);
     fogz = dalloc<real>(NZ); fogev = dalloc<real>(NZ); edge = dalloc<real>(nh); fogxy = dalloc<real>(nh);
     cda = dalloc<real>(nh); caz = dalloc<real>(NZ); canopy = false; cdb = dalloc<real>(nh); cbh = dalloc<real>(nh); bldg = false;
     idzc = dalloc<real>(NZ); idzw = dalloc<real>(NZ + 1); zcen = dalloc<real>(NZ); alz = dalloc<real>(NZ); auz = dalloc<real>(NZ); cdm = dalloc<real>(nh);
@@ -290,7 +290,7 @@ struct Model3D {
 
   void release() {
     real** a[] = { &u, &v, &w, &b, &tr, &u1, &v1, &w1, &b1, &tr1, &u2, &v2, &w2, &b2, &tr2, &su, &sv, &sw, &sb, &st,
-                   &uc, &vc, &wc, &K, &phi, &bf, &cpz, &Ub, &rdc, &rdw, &lamH, &fogz, &fogev, &edge, &fogxy, &cda, &caz, &cdb, &cbh,
+                   &uc, &vc, &wc, &K, &phi, &bf, &cpz, &Ub, &Vbg, &rdc, &rdw, &lamH, &fogz, &fogev, &edge, &fogxy, &cda, &caz, &cdb, &cbh,
                    &idzc, &idzw, &zcen, &alz, &auz, &cdm };
     for (auto q : a) dfree(*q);
     dfree(zlutC); dfree(zlutW);
@@ -337,6 +337,23 @@ struct Model3D {
     auto rdf = [&](double z) { return (p.irdamp > 0.5 && zd < H && z > zd) ? p.rdalpha * 0.5 * (1 - cos(VL_PI * (z - zd) / (H - zd))) : 0.0; };
     for (int k = 0; k < NZ; k++) rc[k] = (real)rdf(zc[k]);
     for (int k = 0; k <= NZ; k++) rw[k] = (real)rdf(zw[k]);
+    // shear line: background v(x, z) on the v faces (x = (i + 1/2) dx), apart from the grid motion.
+    // Open sides: a tanh step across the middle. Wrap sides: the wind turns back across the sides
+    // (where the edge zone is), so the profile repeats smoothly.
+    std::vector<real> vg((long)NZ * NX, 0);
+    if (p.shear_dv != 0) {
+      const double hw = std::max(p.shear_width * 1000, dx) / 2, dep = p.shear_depth * 1000, x0 = Lx / 2;
+      for (int k = 0; k < NZ; k++) {
+        double fz = 1;
+        if (dep > 0) { const double a = (zc[k] - 0.8 * dep) / (0.4 * dep); fz = a <= 0 ? 1 : a >= 1 ? 0 : 0.5 * (1 + cos(VL_PI * a)); }
+        for (int i = 0; i < NX; i++) {
+          const double x = (i + 0.5) * dx - x0;
+          const double s = open ? tanh(x / hw) : tanh(x / hw) - tanh((x - Lx / 2) / hw) - tanh((x + Lx / 2) / hw);
+          vg[(long)k * NX + i] = (real)(0.5 * p.shear_dv * s * fz);
+        }
+      }
+    }
+    to_dev(Vbg, vg.data(), (long)NZ * NX);
     to_dev(Ub, ub.data(), NZ); to_dev(rdc, rc.data(), NZ); to_dev(rdw, rw.data(), NZ + 1);
     // steady buoyancy forcing on w levels
     std::vector<real> hb(nw, 0);
@@ -390,7 +407,7 @@ struct Model3D {
       for (int j = 0; j < NY; j++) for (int i = 0; i < NX; i++) {
         const long idx = k * nh + (long)j * NX + i;
         { const double x = i * dx - xc, y = (j + 0.5) * dx - yc; hu[idx] = (real)(ub[k] - swirl(x, y) * y); }
-        { const double x = (i + 0.5) * dx - xc, y = j * dx - yc; hv[idx] = (real)(swirl(x, y) * x - vmove); }
+        { const double x = (i + 0.5) * dx - xc, y = j * dx - yc; hv[idx] = (real)(swirl(x, y) * x + vg[(long)k * NX + i] - vmove); }
         const double x = (i + 0.5) * dx - xc, y = (j + 0.5) * dx - yc;
         double bb = 0;
         if (p.bub_dt > 0) {
@@ -580,7 +597,7 @@ struct Model3D {
     // grid motion: the ground moves at (-um, -vm) relative to the grid; vb is the background v on the grid
     const real um = (real)umove, vm = (real)vmove, vb = (real)(-vmove);
     const real idx2 = (real)(1 / (dx * dx)), idx1 = (real)(1 / dx);
-    const real *KK = K, *BF = bf, *UB = Ub, *RDC = rdc, *RDW = rdw, *FZ = fogz, *FE = fogev, *EG = edge, *FXY = fogxy;
+    const real *KK = K, *BF = bf, *UB = Ub, *VBG = Vbg, *RDC = rdc, *RDW = rdw, *FZ = fogz, *FE = fogev, *EG = edge, *FXY = fogxy;
     const real itau = (real)(1 / p.fog_time), iedge = (real)(dt_ > 0 ? std::min(1.0 / 8, 0.5 / dt_) : 1.0 / 8), iburn = p.fog_mode > 0.5 ? (real)(1 / p.fog_patch_life) : R(0);
     real *SU = su, *SV = sv, *SW = sw, *SB = sb, *ST = st;
     const real *CDA = canopy ? cda : nullptr, *CAZ = caz, *CDB = bldg ? cdb : nullptr, *CBH = cbh, *ZCN = zcen;
@@ -591,6 +608,7 @@ struct Model3D {
       const long pl = k * nh_, r = pl + (long)j * NX_, rp = pl + (long)(wrp(j + 1, pY)) * NX_, rm = pl + (long)(wrp(j - 1, pY)) * NX_;
       const int iw = wrp(i - 1, pX), ie = wrp(i + 1, pX);
       const real Ubk = UB[k], rdk = RDC[k];
+      const real vbv = vb + VBG[(long)k * NX_ + i], vbu = vb + R(0.5) * (VBG[(long)k * NX_ + iw] + VBG[(long)k * NX_ + i]);   // background v at the v and u faces
       // --- u ---
       const real uu = U[idx];
       const real vu = R(0.25) * (V[r + iw] + V[idx] + V[rp + iw] + V[rp + i]);
@@ -617,7 +635,7 @@ struct Model3D {
         }
         SU[idx] = s;
       }
-      DU[idx] = U0[idx] + c * (-adv + f * (vu - vb) + SU[idx]);
+      DU[idx] = U0[idx] + c * (-adv + f * (vu - vbu) + SU[idx]);
       // --- v ---
       const real vv = V[idx];
       const real uv = R(0.25) * (U[rm + i] + U[rm + ie] + U[idx] + U[r + ie]);
@@ -626,10 +644,10 @@ struct Model3D {
       if (slow) {
         const real vUp = k < NZ_ - 1 ? V[idx + nh_] : vv, vDn = k > 0 ? V[idx - nh_] : gs * (vv + vm) - vm;
         const real Kv = R(0.5) * (KK[idx] + KK[rm + i]);
-        real s = Kv * (lapHf(V + pl, j, i, NX_, pX, pY, idx2) + ((vUp - vv) * izu - (vv - vDn) * izd) * izc) - rdk * (vv - vb);
+        real s = Kv * (lapHf(V + pl, j, i, NX_, pX, pY, idx2) + ((vUp - vv) * izu - (vv - vDn) * izd) * izc) - rdk * (vv - vbv);
         if (k6 != 0) s += k6 * (h6f(V + pl, j, i, NX_, pX, pY) + hyperZ(V, idx, nh_, k, NZ_ - 1));
         if (semi && k == 0) { const real ug = uv + um, vg = vv + vm; s -= R(0.5) * (CDM[rem] + CDM[(long)(wrp(j - 1, pY)) * NX_ + i]) * std::sqrt(ug * ug + vg * vg) * vg * izc; }
-        s -= EG[rem] * (vv - vb) * iedge;
+        s -= EG[rem] * (vv - vbv) * iedge;
         if (CDA && CAZ[k] > 0) {
           const real ug = uv + um, vg = vv + vm, cdk = R(0.5) * (CDA[rem] + CDA[(long)(wrp(j - 1, pY)) * NX_ + i]) * CAZ[k];
           real rt = cdk * std::sqrt(ug * ug + vg * vg); if (rt > rlim) rt = rlim; s -= rt * vg;
