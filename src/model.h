@@ -7,7 +7,7 @@
 // side and everything else has zero gradient across it (outflow leaves, inflow
 // carries the air at the edge in), the total in- and outflow is kept in balance,
 // and the pressure solve has no flow through the sides' faces (a cosine transform,
-// done as an FFT of the domain mirrored in x and y). sides = wrap: periodic, with
+// done with one real 2D FFT, fft.h). sides = wrap: periodic, with
 // an optional edge zone where the flow is relaxed to the background state.
 //   * RK3 (Wicker-Skamarock) with an adaptive time step (CFL target)
 //   * 5th/3rd-order upwind advection (CM1 default), 6th-order hyperdiffusion
@@ -87,13 +87,14 @@ HD inline real hyperZ(const real* q, long c, long s, int i, int N) {
   return (q[c + s] + q[c - s] - 2 * q[c]) / 4;
 }
 
-// Open sides: the outflow through the sides' faces at grid point q of level k (m/s; east and north faces
-// count +, west and south -). Faces: u at i = 0 (west) and i = NX - 1 (east), v at j = 0 and j = NY - 1.
-HD inline real sideFlux(const real* U, const real* V, int k, long q, int NX, int NXp, int NYp, long nh) {
-  const int i = (int)(q % NX), j = (int)(q / NX); const long o = k * nh + q; real f = 0;
-  if (j < NYp) { if (i == 0) f -= U[o]; else if (i == NXp) f += U[o]; }
-  if (i < NXp) { if (j == 0) f -= V[o]; else if (j == NYp) f += V[o]; }
-  return f;
+// Open sides: face e (0 .. 2 (NXp + NYp) - 1) of level k: west faces (u at i = 0), east (u at i = NXp),
+// south (v at j = 0), north (v at j = NYp). Returns its outflow (m/s); d != 0: lowers the outflow by d.
+HD inline real sideFace(real* U, real* V, int k, long e, int NX, int NXp, int NYp, long nh, real d) {
+  const long pl = k * nh;
+  if (e < NYp) { real& u = U[pl + e * NX]; u += d; return -u; }
+  e -= NYp; if (e < NYp) { real& u = U[pl + e * NX + NXp]; u -= d; return u; }
+  e -= NYp; if (e < NXp) { real& v = V[pl + e]; v += d; return -v; }
+  e -= NXp; { real& v = V[pl + (long)NYp * NX + e]; v -= d; return v; }
 }
 
 // Seeded PRNG (mulberry32), so a seed gives the same noise on every machine
@@ -188,7 +189,7 @@ struct Model3D {
   Params p;
   int NX = 0, NY = 0, NZ = 0; long nh = 0, n = 0, nw = 0, nq = 0;   // nq: half-spectrum values per level
   // open sides: cells 0..NXp-1, 0..NYp-1 are the domain (the last column and row hold boundary values);
-  // PX, PY: the period passed to the stencils (negative: open); FX, FY: the pressure FFT's size (mirrored)
+  // PX, PY: the period passed to the stencils (negative: open); FX, FY: 2 NXp, 2 NYp with open sides (the cosine modes are those of a grid twice as wide), else NX, NY
   bool open = false; int NXp = 0, NYp = 0, PX = 0, PY = 0, FX = 0, FY = 0; real* mir = 0; float* lsd = 0;
   double dx = 0, dz = 0, Lx = 0, Ly = 0, H = 0;
   int ord = 5;
@@ -209,7 +210,7 @@ struct Model3D {
   VortexTracker vtrack;   // the vortex center for the time series
   std::vector<Patch> patches; std::vector<real> edgeH, fogxyH; Mulberry32 prng{ 1 }; double fogUpdated = -1e30;
   cplx* ft = 0; float* lev = 0; float* fbuf = 0;
-  FFT2Batch fft;
+  FFT2Batch fft; DCT2Batch dct;   // the pressure solve's transforms: periodic (wrap sides) or cosine (open sides)
   // state
   double umove = 0, vmove = 0;   // grid motion over the ground (follow_domain), m/s
   double t = 0, dt = 0, maxU = 0, maxW = 0, maxWr = 0, maxK = 0, dtLimit = 0; long nstep = 0; bool blown = false;
@@ -219,10 +220,10 @@ struct Model3D {
     const double c = q.nx * q.ny * q.nz, cw = q.nx * q.ny * (q.nz + 1);
     const double cells = q.trees > 0.5 || q.city > 0.5 ? std::min(16e6, pow(4000 * q.L / 7.0, 2) * std::max(1.0, q.ny / q.nx)) : 0;   // tree cells (the domain and its scenery), 5 bytes each
     const bool op = q.sides < 0.5; const int fx = op ? 2 * ((int)q.nx - 1) : (int)q.nx, fy = op ? 2 * ((int)q.ny - 1) : (int)q.ny;
-    // open sides: the mirrored pressure FFT is 4x larger (spectrum: cpz + ft, 3 reals per value), plus the mirrored copy
-    const double extra = op ? 3 * ((double)fy * (fx / 2 + 1) - q.ny * (q.nx / 2 + 1)) * q.nz + (double)fx * fy * q.nz : 0;
+    // open sides: the cosine modes' spectrum is twice as large (cpz + ft: 3 reals per value), plus the transform's work array
+    const double extra = op ? 3 * ((double)(q.nx - 1) * (q.ny - 1) - q.ny * (q.nx / 2 + 1)) * q.nz + (double)(q.nx - 1) * (q.ny - 1) * q.nz : 0;
     return (24 * c + 5 * cw + 2 * q.nx * q.ny + extra) * sizeof(real) + 9 * c * 4
-           + FFT2Batch::workBytes(fx, fy, (int)q.nz) + cells * 5 + (1 << 18) * 33.0;
+           + (op ? 0.0 : FFT2Batch::workBytes((int)q.nx, (int)q.ny, (int)q.nz)) + cells * 5 + (1 << 18) * 33.0;
   }
 
   // rs: continue from a restart (the state replaces the initial conditions)
@@ -236,7 +237,7 @@ struct Model3D {
     dzmin = *std::min_element(dzcH.begin(), dzcH.end());
     open = p.sides < 0.5; NXp = open ? NX - 1 : NX; NYp = open ? NY - 1 : NY;
     PX = open ? -NX : NX; PY = open ? -NY : NY; FX = open ? 2 * NXp : NX; FY = open ? 2 * NYp : NY;
-    nh = (long)NX * NY; n = nh * NZ; nw = nh * (NZ + 1); nq = (long)FY * (FX / 2 + 1);
+    nh = (long)NX * NY; n = nh * NZ; nw = nh * (NZ + 1); nq = open ? (long)NXp * NYp : (long)NY * (NX / 2 + 1);   // spectrum values per level
     static const int orders[4] = { 5, 3, 2, 1 }; ord = orders[(int)p.adv];
     umove = p.follow_domain > 0.5 ? 0.5 * (p.usfc + p.utop) : 0; vmove = 0;
     if (rs) { umove = rs->umove; vmove = rs->vmove; }   // the grid keeps moving as it did
@@ -252,8 +253,8 @@ struct Model3D {
     cda = dalloc<real>(nh); caz = dalloc<real>(NZ); canopy = false; cdb = dalloc<real>(nh); cbh = dalloc<real>(nh); bldg = false;
     idzc = dalloc<real>(NZ); idzw = dalloc<real>(NZ + 1); zcen = dalloc<real>(NZ); alz = dalloc<real>(NZ); auz = dalloc<real>(NZ); cdm = dalloc<real>(nh);
     zlutC = dalloc<float>(1025); zlutW = dalloc<float>(1025);
-    if (open) { mir = dalloc<real>((long)FX * FY * NZ); lsd = dalloc<float>(NZ + 1); }
-    fft.init(FX, FY, NZ);
+    if (open) { mir = dalloc<real>(nq * NZ); lsd = dalloc<float>(NZ + 1); dct.init(NXp, NYp, NZ, mir, ft); }
+    else fft.init(NX, NY, NZ);
     hostSetup();
     t = 0; nstep = 0; dt = std::min(1.0, p.dtmax); blown = false;
     maxU = 0; maxW = 0; maxK = p.kconst;
@@ -293,14 +294,15 @@ struct Model3D {
                    &idzc, &idzw, &zcen, &alz, &auz, &cdm };
     for (auto q : a) dfree(*q);
     dfree(zlutC); dfree(zlutW);
-    dfree(ft); dfree(lev); dfree(fbuf); if (mir) { dfree(mir); dfree(lsd); }
+    dfree(ft); dfree(lev); dfree(fbuf); if (mir) { dfree(mir); dfree(lsd); dct.release(); }
   }
 
   // Base state, forcing, damping, eigenvalues and initial conditions (computed on the host)
   void hostSetup() {
     // eigenvalues of the horizontal Laplacian on the half spectrum (kx <= NX/2)
-    const int NXh = FX / 2 + 1; std::vector<real> h(nq);
-    for (int ky = 0; ky < FY; ky++) for (int kx = 0; kx < NXh; kx++) {
+    // (open sides: of the cosine modes, kx < NXp, ky < NYp; sin(pi k / 2N) instead of sin(pi k / N))
+    const int NXh = open ? NXp : NX / 2 + 1, nyk = open ? NYp : NY; std::vector<real> h(nq);
+    for (int ky = 0; ky < nyk; ky++) for (int kx = 0; kx < NXh; kx++) {
       const double sx = sin(VL_PI * kx / FX), sy = sin(VL_PI * ky / FY);
       h[(long)ky * NXh + kx] = (real)(-4 / (dx * dx) * (sx * sx + sy * sy));
     }
@@ -409,25 +411,29 @@ struct Model3D {
   // the normal wind on all the sides' faces.
   void applySides(real* U, real* V, real* W, real* B, real* TR) {
     if (!open) return;
-    const int NX_ = NX, NY_ = NY, NXp_ = NXp, NYp_ = NYp; const long nh_ = nh;
-    pfor3(NX, NY, NZ, LAMBDA(int i, int j, int k, long idx) {
-      const long pl = k * nh_;
-      { const int si = i == 0 ? 1 : (i == NX_ - 1 ? NX_ - 2 : i), sj = j == NY_ - 1 ? NY_ - 2 : j; if (si != i || sj != j) U[idx] = U[pl + (long)sj * NX_ + si]; }
-      { const int sj = j == 0 ? 1 : (j == NY_ - 1 ? NY_ - 2 : j), si = i == NX_ - 1 ? NX_ - 2 : i; if (si != i || sj != j) V[idx] = V[pl + (long)sj * NX_ + si]; }
-      const int si = i == NX_ - 1 ? NX_ - 2 : i, sj = j == NY_ - 1 ? NY_ - 2 : j;
-      if (si != i || sj != j) { const long src = pl + (long)sj * NX_ + si; B[idx] = B[src]; TR[idx] = TR[src]; }
+    const int NX_ = NX, NY_ = NY, NXp_ = NXp, NYp_ = NYp; const long nh_ = nh, ne = (long)NX + NY;
+    // only the cells along the sides: e < NY: (0, e) and (NX - 1, e); else (e - NY, 0) and (e - NY, NY - 1).
+    // Every value is copied from a cell strictly inside, so the order does not matter.
+    pfor(ne * NZ, LAMBDA(long q) {
+      const long e = q % ne; const int k = (int)(q / ne); const long pl = k * nh_;
+      for (int s2 = 0; s2 < 2; s2++) {
+        const int i = e < NY_ ? (s2 ? NX_ - 1 : 0) : (int)(e - NY_), j = e < NY_ ? (int)e : (s2 ? NY_ - 1 : 0);
+        const long idx = pl + (long)j * NX_ + i;
+        { const int si = i == 0 ? 1 : (i == NX_ - 1 ? NX_ - 2 : i), sj = j == NY_ - 1 ? NY_ - 2 : j; if (si != i || sj != j) U[idx] = U[pl + (long)sj * NX_ + si]; }
+        { const int sj = j == 0 ? 1 : (j == NY_ - 1 ? NY_ - 2 : j), si = i == NX_ - 1 ? NX_ - 2 : i; if (si != i || sj != j) V[idx] = V[pl + (long)sj * NX_ + si]; }
+        const int si = i == NX_ - 1 ? NX_ - 2 : i, sj = j == NY_ - 1 ? NY_ - 2 : j;
+        if (si != i || sj != j) {
+          const long src = pl + (long)sj * NX_ + si; B[idx] = B[src]; TR[idx] = TR[src];
+          if (k > 0) W[idx] = W[src];   // w levels 1..NZ-1 (ground and lid stay 0)
+        }
+      }
     });
-    if (NZ > 1) pfor3(NX, NY, NZ - 1, LAMBDA(int i, int j, int km, long q) {
-      const int si = i == NX_ - 1 ? NX_ - 2 : i, sj = j == NY_ - 1 ? NY_ - 2 : j;
-      if (si != i || sj != j) W[q + nh_] = W[q + nh_ - (long)(i - si) - (long)(j - sj) * NX_];
-    });
-    const real* IZC = idzc;
-    const double out = reduce(n, RSUM, LAMBDA(long idx) { const int k = (int)(idx / nh_); return (double)(sideFlux(U, V, k, idx - k * nh_, NX_, NXp_, NYp_, nh_) / IZC[k]); });
+    // the net outflow through the sides (m/s summed over the faces, times the level thickness)
+    const long nb = 2L * (NXp + NYp); const real* IZC = idzc;
+    const double out = reduce(nb * NZ, RSUM, LAMBDA(long q) {
+      const int k = (int)(q / nb); return (double)(sideFace(U, V, k, q % nb, NX_, NXp_, NYp_, nh_, R(0)) / IZC[k]); });
     const real d = (real)(out / (2.0 * (NXp + NYp) * H));   // the mean outflow speed through the sides
-    pfor3(NX, NY, NZ, LAMBDA(int i, int j, int k, long idx) {
-      if (j < NYp_) { if (i == 0) U[idx] += d; else if (i == NXp_) U[idx] -= d; }
-      if (i < NXp_) { if (j == 0) V[idx] += d; else if (j == NYp_) V[idx] -= d; }
-    });
+    pfor(nb * NZ, LAMBDA(long q) { const int k = (int)(q / nb); sideFace(U, V, k, q % nb, NX_, NXp_, NYp_, nh_, d); });
   }
 
   // Make (u,v,w) non-divergent: solve lap(phi) = div(u)/cdt, then u -= cdt grad(phi)
@@ -441,16 +447,29 @@ struct Model3D {
       const long r = k * nh_ + (long)j * NX_, rp = k * nh_ + (long)(wrp(j + 1, pY)) * NX_;
       PH[idx] = ((U[r + (wrp(i + 1, pX))] - U[idx]) * idx1 + (V[rp + i] - V[idx]) * idx1 + (W[idx + nh_] - W[idx]) * IZC[k]) * icdt;
     });
-    const int FX_ = FX, FY_ = FY, NXp_ = NXp, NYp_ = NYp; real* MI = mir;
-    if (open) {   // the domain's divergence mirrored in x and y: an even function, so the FFT solves with no flow through the sides
-      pfor((long)FX * FY * NZ, LAMBDA(long q) {
-        const int i2 = (int)(q % FX_), j2 = (int)((q / FX_) % FY_), k = (int)(q / ((long)FX_ * FY_));
-        const int i = i2 < NXp_ ? i2 : FX_ - 1 - i2, j = j2 < NYp_ ? j2 : FY_ - 1 - j2;
-        MI[q] = PH[k * nh_ + (long)j * NX_ + i];
+    const int NXp_ = NXp, NYp_ = NYp;
+    if (open) {   // cosine modes (no flow through the sides' faces): the coefficients in PH (compact), solved level by level
+      dct.forward(PH, NX, nh, PH);
+      const real scl = (real)(1.0 / ((double)NXp * NYp));
+      pfor(nq, LAMBDA(long m) {
+        if (m == 0) { for (int k = 0; k < NZ_; k++) PH[k * nq_] = 0; return; }
+        const real lam = LH[m]; real d = 0;
+        for (int k = 0; k < NZ_; k++) {   // Thomas algorithm (real modes)
+          const real bk = -(AL[k] + AU[k]) + lam, fr = PH[k * nq_ + m] * scl;
+          if (k == 0) { CP[m] = AU[0] / bk; d = fr / bk; }
+          else { const real mm = bk - AL[k] * CP[(k - 1) * nq_ + m]; CP[k * nq_ + m] = AU[k] / mm; d = (fr - AL[k] * d) / mm; }
+          PH[k * nq_ + m] = d;
+        }
+        for (int k = NZ_ - 2; k >= 0; k--) PH[k * nq_ + m] -= CP[k * nq_ + m] * PH[(k + 1) * nq_ + m];
       });
-      fft.forward(MI, F);
-    } else fft.forward(PH, F);
-    const real scale = (real)(1.0 / ((double)FX * FY));
+      dct.inverse(PH, PH, NX, nh);
+      pfor3(NX, NY, NZ, LAMBDA(int i, int j, int k, long idx) {   // the boundary column and row copy their neighbors
+        if (i < NXp_ && j < NYp_) return;
+        PH[idx] = PH[k * nh_ + (long)(j < NYp_ ? j : NYp_ - 1) * NX_ + (i < NXp_ ? i : NXp_ - 1)];
+      });
+    } else {
+    fft.forward(PH, F);
+    const real scale = (real)(1.0 / ((double)NX * NY));
     pfor(nq, LAMBDA(long m) {
       if (m == 0) { for (int k = 0; k < NZ_; k++) { F[k * nq_].re = 0; F[k * nq_].im = 0; } return; }
       const real lam = LH[m];
@@ -467,13 +486,8 @@ struct Model3D {
         F[k * nq_ + m].im -= CP[k * nq_ + m] * F[(k + 1) * nq_ + m].im;
       }
     });
-    if (open) {   // back from the mirrored grid; the boundary column and row copy their neighbors (no flow through the sides' faces)
-      fft.inverse(F, MI);
-      pfor3(NX, NY, NZ, LAMBDA(int i, int j, int k, long idx) {
-        const int ii = i < NXp_ ? i : NXp_ - 1, jj = j < NYp_ ? j : NYp_ - 1;
-        PH[idx] = MI[((long)k * FY_ + jj) * FX_ + ii];
-      });
-    } else fft.inverse(F, PH);
+    fft.inverse(F, PH);
+    }
     // all three gradients in one pass
     pfor3(NX, NY, NZ, LAMBDA(int i, int j, int k, long idx) {
       const long r = k * nh_ + (long)j * NX_, rm = k * nh_ + (long)(wrp(j - 1, pY)) * NX_;
@@ -491,7 +505,7 @@ struct Model3D {
       // the level-mean w (not touched by the solve) from what flows in and out through the sides: the mean w at
       // the top of level k = at its bottom minus its net outflow per area (0 at the top: the flows are balanced)
       float* LO = lsd;
-      level_sum(NZ, nh, LAMBDA(int k, long q) { return (float)sideFlux(U, V, k, q, NX_, NXp_, NYp_, nh_); }, LO);
+      level_sum(NZ, 2L * (NXp + NYp), LAMBDA(int k, long e) { return (float)sideFace(U, V, k, e, NX_, NXp_, NYp_, nh_, R(0)); }, LO);
       level_sum(NZ - 1, nh, LAMBDA(int k, long q) {
         const int i = (int)(q % NX_), j = (int)(q / NX_); return i < NXp_ && j < NYp_ ? (float)W[(k + 1) * nh_ + q] : 0.f; }, LV);
       const real inA = (real)(1.0 / ((double)NXp * NYp)), dxr = (real)dx; const int NZ_ = NZ; const real* IZC = idzc;
