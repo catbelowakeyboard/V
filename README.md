@@ -163,14 +163,21 @@ running straight through.
 
 ## Open sides
 
-The box is open at the sides. In an edge zone (`edge`, a fraction of the domain width,
-0.1 by default), only the storm's disturbance (its extra wind, warm air and fog) is
-removed, so air flowing in brings the plain background wind. The pull starts very gently
-where the zone begins and gets strong only at the very edge (within about 8 s), so the
-storm's flow fades out as it leaves instead of hitting a wall and bouncing back, and
-nothing comes back in from the other side. A vortex that drifts out of the box is gone in
-a minute or two and leaves almost nothing behind. The ground is solid (free-slip, no-slip,
-or with surface drag) and the top is a lid.
+The sides of the box are truly open (`sides = 'open'`, the default): there is no wrap-around
+and no damping zone. Air the storm pushes out leaves through the sides, and air flows in to
+replace it; the wind normal to a side, the temperature and the fog have zero gradient across
+it, and the total inflow and outflow are kept in balance, since the ground and the lid are
+solid. The pressure is solved with no flow through the sides' faces (a cosine transform, done
+as an FFT of the domain mirrored in x and y). So an updraft draws air in at low levels and
+lets it out aloft, as in an open atmosphere, instead of the box filling with sinking air, and
+a vortex that drifts out of the box simply leaves. The last grid column and row hold the
+boundary values, so the domain is one grid cell smaller than `L` in each direction. Open sides
+cost about 1.3-2x the run time of wrap-around sides (the mirrored pressure FFT is 4x larger).
+
+`sides = 'wrap'` gives the earlier behavior: periodic sides, where what leaves one side comes
+back in the other, with an edge zone (`edge`, a fraction of the domain width, 0.1 by default)
+where the storm's disturbance is removed before it can wrap around. The ground is solid
+(free-slip, no-slip, or with surface drag) and the top is a lid.
 
 ## Vertical grid
 

@@ -1,10 +1,14 @@
 // ============================================================================
 // VortexLab 3D model: dry Boussinesq, incompressible flow on an Arakawa C-grid
-// (staggered like CM1). Open sides (absorbing edge zone), rigid ground and lid.
+// (staggered like CM1). Open sides, rigid ground and lid.
 // Prognostic: u, v, w, buoyancy b, ground fog (a tracer that is refilled near the
-// ground). Open sides: in a zone along the edges everything is relaxed to the calm
-// background state within ~20 s, so whatever leaves the box is gone and nothing
-// wraps around (the pressure solver itself is periodic).
+// ground). Sides (sides = open, the default): truly open. The last grid column and
+// row are outside the domain (they hold the boundary values), the wind normal to a
+// side and everything else has zero gradient across it (outflow leaves, inflow
+// carries the air at the edge in), the total in- and outflow is kept in balance,
+// and the pressure solve has no flow through the sides' faces (a cosine transform,
+// done as an FFT of the domain mirrored in x and y). sides = wrap: periodic, with
+// an optional edge zone where the flow is relaxed to the background state.
 //   * RK3 (Wicker-Skamarock) with an adaptive time step (CFL target)
 //   * 5th/3rd-order upwind advection (CM1 default), 6th-order hyperdiffusion
 //   * constant-K or Smagorinsky turbulence, free/no-slip/semi-slip ground
@@ -21,8 +25,12 @@
 const double G_ = 9.81, TH0 = 300, RHO = 1.1;
 
 // ---------------------------------------------------------------- stencils ----
-// periodic index for i in [-n, 2n): any grid size, not just powers of 2
-HD inline int wrp(int i, int n) { return i < 0 ? i + n : (i >= n ? i - n : i); }
+// neighbor index for i in [-n, 2n): periodic for n > 0 (any grid size); n < 0: open sides, the index
+// clamped to [0, -n - 1] (zero gradient beyond the boundary)
+HD inline int wrp(int i, int n) {
+  if (n < 0) return i < 0 ? 0 : (i >= -n ? -n - 1 : i);
+  return i < 0 ? i + n : (i >= n ? i - n : i);
+}
 // periodic upwind derivative (undivided) from 7 values centered on q0
 HD inline real upP(real m3, real m2, real m1, real q0, real p1, real p2, real p3, real c, int ord) {
   switch (ord) {
@@ -77,6 +85,15 @@ HD inline real hyperZ(const real* q, long c, long s, int i, int N) {
   if (i - 3 >= 0 && i + 3 <= N) return (q[c + 3 * s] + q[c - 3 * s] - 6 * (q[c + 2 * s] + q[c - 2 * s]) + 15 * (q[c + s] + q[c - s]) - 20 * q[c]) / 64;
   if (i - 2 >= 0 && i + 2 <= N) return -(q[c + 2 * s] + q[c - 2 * s] - 4 * (q[c + s] + q[c - s]) + 6 * q[c]) / 16;
   return (q[c + s] + q[c - s] - 2 * q[c]) / 4;
+}
+
+// Open sides: the outflow through the sides' faces at grid point q of level k (m/s; east and north faces
+// count +, west and south -). Faces: u at i = 0 (west) and i = NX - 1 (east), v at j = 0 and j = NY - 1.
+HD inline real sideFlux(const real* U, const real* V, int k, long q, int NX, int NXp, int NYp, long nh) {
+  const int i = (int)(q % NX), j = (int)(q / NX); const long o = k * nh + q; real f = 0;
+  if (j < NYp) { if (i == 0) f -= U[o]; else if (i == NXp) f += U[o]; }
+  if (i < NXp) { if (j == 0) f -= V[o]; else if (j == NYp) f += V[o]; }
+  return f;
 }
 
 // Seeded PRNG (mulberry32), so a seed gives the same noise on every machine
@@ -170,6 +187,9 @@ inline std::string verticalGrid(const Params& p, std::vector<double>& zw) {
 struct Model3D {
   Params p;
   int NX = 0, NY = 0, NZ = 0; long nh = 0, n = 0, nw = 0, nq = 0;   // nq: half-spectrum values per level
+  // open sides: cells 0..NXp-1, 0..NYp-1 are the domain (the last column and row hold boundary values);
+  // PX, PY: the period passed to the stencils (negative: open); FX, FY: the pressure FFT's size (mirrored)
+  bool open = false; int NXp = 0, NYp = 0, PX = 0, PY = 0, FX = 0, FY = 0; real* mir = 0; float* lsd = 0;
   double dx = 0, dz = 0, Lx = 0, Ly = 0, H = 0;
   int ord = 5;
   // device arrays
@@ -198,7 +218,11 @@ struct Model3D {
   static double deviceBytes(const Params& q) {
     const double c = q.nx * q.ny * q.nz, cw = q.nx * q.ny * (q.nz + 1);
     const double cells = q.trees > 0.5 || q.city > 0.5 ? std::min(16e6, pow(4000 * q.L / 7.0, 2) * std::max(1.0, q.ny / q.nx)) : 0;   // tree cells (the domain and its scenery), 5 bytes each
-    return (24 * c + 5 * cw + 2 * q.nx * q.ny) * sizeof(real) + 9 * c * 4 + FFT2Batch::workBytes((int)q.nx, (int)q.ny, (int)q.nz) + cells * 5 + (1 << 18) * 33.0;
+    const bool op = q.sides < 0.5; const int fx = op ? 2 * ((int)q.nx - 1) : (int)q.nx, fy = op ? 2 * ((int)q.ny - 1) : (int)q.ny;
+    // open sides: the mirrored pressure FFT is 4x larger (spectrum: cpz + ft, 3 reals per value), plus the mirrored copy
+    const double extra = op ? 3 * ((double)fy * (fx / 2 + 1) - q.ny * (q.nx / 2 + 1)) * q.nz + (double)fx * fy * q.nz : 0;
+    return (24 * c + 5 * cw + 2 * q.nx * q.ny + extra) * sizeof(real) + 9 * c * 4
+           + FFT2Batch::workBytes(fx, fy, (int)q.nz) + cells * 5 + (1 << 18) * 33.0;
   }
 
   // rs: continue from a restart (the state replaces the initial conditions)
@@ -210,7 +234,9 @@ struct Model3D {
     zcH.resize(NZ); dzcH.resize(NZ);
     for (int k = 0; k < NZ; k++) { zcH[k] = 0.5 * (zwH[k] + zwH[k + 1]); dzcH[k] = zwH[k + 1] - zwH[k]; }
     dzmin = *std::min_element(dzcH.begin(), dzcH.end());
-    nh = (long)NX * NY; n = nh * NZ; nw = nh * (NZ + 1); nq = (long)NY * (NX / 2 + 1);
+    open = p.sides < 0.5; NXp = open ? NX - 1 : NX; NYp = open ? NY - 1 : NY;
+    PX = open ? -NX : NX; PY = open ? -NY : NY; FX = open ? 2 * NXp : NX; FY = open ? 2 * NYp : NY;
+    nh = (long)NX * NY; n = nh * NZ; nw = nh * (NZ + 1); nq = (long)FY * (FX / 2 + 1);
     static const int orders[4] = { 5, 3, 2, 1 }; ord = orders[(int)p.adv];
     umove = p.follow_domain > 0.5 ? 0.5 * (p.usfc + p.utop) : 0; vmove = 0;
     if (rs) { umove = rs->umove; vmove = rs->vmove; }   // the grid keeps moving as it did
@@ -226,12 +252,13 @@ struct Model3D {
     cda = dalloc<real>(nh); caz = dalloc<real>(NZ); canopy = false; cdb = dalloc<real>(nh); cbh = dalloc<real>(nh); bldg = false;
     idzc = dalloc<real>(NZ); idzw = dalloc<real>(NZ + 1); zcen = dalloc<real>(NZ); alz = dalloc<real>(NZ); auz = dalloc<real>(NZ); cdm = dalloc<real>(nh);
     zlutC = dalloc<float>(1025); zlutW = dalloc<float>(1025);
-    fft.init(NX, NY, NZ);
+    if (open) { mir = dalloc<real>((long)FX * FY * NZ); lsd = dalloc<float>(NZ + 1); }
+    fft.init(FX, FY, NZ);
     hostSetup();
     t = 0; nstep = 0; dt = std::min(1.0, p.dtmax); blown = false;
     maxU = 0; maxW = 0; maxK = p.kconst;
     if (rs) loadState(*rs);
-    else { project(u, v, w, 1); real* ph = phi; pfor(n, LAMBDA(long i) { ph[i] = 0; }); }
+    else { applySides(u, v, w, b, tr); project(u, v, w, 1); real* ph = phi; pfor(n, LAMBDA(long i) { ph[i] = 0; }); }
     maxima(u, v, w);
   }
 
@@ -266,15 +293,15 @@ struct Model3D {
                    &idzc, &idzw, &zcen, &alz, &auz, &cdm };
     for (auto q : a) dfree(*q);
     dfree(zlutC); dfree(zlutW);
-    dfree(ft); dfree(lev); dfree(fbuf);
+    dfree(ft); dfree(lev); dfree(fbuf); if (mir) { dfree(mir); dfree(lsd); }
   }
 
   // Base state, forcing, damping, eigenvalues and initial conditions (computed on the host)
   void hostSetup() {
     // eigenvalues of the horizontal Laplacian on the half spectrum (kx <= NX/2)
-    const int NXh = NX / 2 + 1; std::vector<real> h(nq);
-    for (int ky = 0; ky < NY; ky++) for (int kx = 0; kx < NXh; kx++) {
-      const double sx = sin(VL_PI * kx / NX), sy = sin(VL_PI * ky / NY);
+    const int NXh = FX / 2 + 1; std::vector<real> h(nq);
+    for (int ky = 0; ky < FY; ky++) for (int kx = 0; kx < NXh; kx++) {
+      const double sx = sin(VL_PI * kx / FX), sy = sin(VL_PI * ky / FY);
       h[(long)ky * NXh + kx] = (real)(-4 / (dx * dx) * (sx * sx + sy * sy));
     }
     to_dev(lamH, h.data(), nq);
@@ -332,7 +359,7 @@ struct Model3D {
     std::vector<real> fe(NZ, 0);
     if (p.fog_top > 0) for (int k = 0; k < NZ; k++) { const double a = (zc[k] - p.fog_top * 1000) / 300; fe[k] = (real)(a <= 0 ? 0 : (a >= 1 ? 1 : a * a) / 20.0); }
     to_dev(fogev, fe.data(), NZ);
-    const double band = p.edge * std::min(Lx, Ly);
+    const double band = open ? 0 : p.edge * std::min(Lx, Ly);   // the edge zone: wrap-around sides only
     for (int j = 0; j < NY; j++) for (int i = 0; i < NX; i++) {
       const double x = (i + 0.5) * dx, y = (j + 0.5) * dx, dd = std::min(std::min(x, Lx - x), std::min(y, Ly - y));
       // smooth ramp: barely felt where the zone starts, full strength at the boundary (cos^4), so
@@ -376,9 +403,36 @@ struct Model3D {
     to_dev(u, hu.data(), n); to_dev(v, hv.data(), n); to_dev(b, hbb.data(), n); to_dev(tr, ht.data(), n);
   }
 
+  // Open sides, before each projection: the boundary values (zero gradient across the sides: the face
+  // normal to a side and the column and row outside the domain copy their inner neighbors), then the
+  // in- and outflow balanced (rigid ground and lid: what comes in must go out) by a uniform change of
+  // the normal wind on all the sides' faces.
+  void applySides(real* U, real* V, real* W, real* B, real* TR) {
+    if (!open) return;
+    const int NX_ = NX, NY_ = NY, NXp_ = NXp, NYp_ = NYp; const long nh_ = nh;
+    pfor3(NX, NY, NZ, LAMBDA(int i, int j, int k, long idx) {
+      const long pl = k * nh_;
+      { const int si = i == 0 ? 1 : (i == NX_ - 1 ? NX_ - 2 : i), sj = j == NY_ - 1 ? NY_ - 2 : j; if (si != i || sj != j) U[idx] = U[pl + (long)sj * NX_ + si]; }
+      { const int sj = j == 0 ? 1 : (j == NY_ - 1 ? NY_ - 2 : j), si = i == NX_ - 1 ? NX_ - 2 : i; if (si != i || sj != j) V[idx] = V[pl + (long)sj * NX_ + si]; }
+      const int si = i == NX_ - 1 ? NX_ - 2 : i, sj = j == NY_ - 1 ? NY_ - 2 : j;
+      if (si != i || sj != j) { const long src = pl + (long)sj * NX_ + si; B[idx] = B[src]; TR[idx] = TR[src]; }
+    });
+    if (NZ > 1) pfor3(NX, NY, NZ - 1, LAMBDA(int i, int j, int km, long q) {
+      const int si = i == NX_ - 1 ? NX_ - 2 : i, sj = j == NY_ - 1 ? NY_ - 2 : j;
+      if (si != i || sj != j) W[q + nh_] = W[q + nh_ - (long)(i - si) - (long)(j - sj) * NX_];
+    });
+    const real* IZC = idzc;
+    const double out = reduce(n, RSUM, LAMBDA(long idx) { const int k = (int)(idx / nh_); return (double)(sideFlux(U, V, k, idx - k * nh_, NX_, NXp_, NYp_, nh_) / IZC[k]); });
+    const real d = (real)(out / (2.0 * (NXp + NYp) * H));   // the mean outflow speed through the sides
+    pfor3(NX, NY, NZ, LAMBDA(int i, int j, int k, long idx) {
+      if (j < NYp_) { if (i == 0) U[idx] += d; else if (i == NXp_) U[idx] -= d; }
+      if (i < NXp_) { if (j == 0) V[idx] += d; else if (j == NYp_) V[idx] -= d; }
+    });
+  }
+
   // Make (u,v,w) non-divergent: solve lap(phi) = div(u)/cdt, then u -= cdt grad(phi)
   void project(real* U, real* V, real* W, double cdt_) {
-    const int NX_ = NX, NZ_ = NZ, pX = NX, pY = NY; const long nh_ = nh, nq_ = nq;
+    const int NX_ = NX, NZ_ = NZ, pX = PX, pY = PY; const long nh_ = nh, nq_ = nq;
     const real idx1 = (real)(1 / dx), icdt = (real)(1 / cdt_), cdt = (real)cdt_;
     cplx* F = ft; real* PH = phi; real* CP = cpz; const real* LH = lamH; float* LV = lev;
     const real *IZC = idzc, *IZW = idzw, *AL = alz, *AU = auz;
@@ -387,8 +441,16 @@ struct Model3D {
       const long r = k * nh_ + (long)j * NX_, rp = k * nh_ + (long)(wrp(j + 1, pY)) * NX_;
       PH[idx] = ((U[r + (wrp(i + 1, pX))] - U[idx]) * idx1 + (V[rp + i] - V[idx]) * idx1 + (W[idx + nh_] - W[idx]) * IZC[k]) * icdt;
     });
-    fft.forward(PH, F);
-    const real scale = (real)(1.0 / ((double)NX * NY));
+    const int FX_ = FX, FY_ = FY, NXp_ = NXp, NYp_ = NYp; real* MI = mir;
+    if (open) {   // the domain's divergence mirrored in x and y: an even function, so the FFT solves with no flow through the sides
+      pfor((long)FX * FY * NZ, LAMBDA(long q) {
+        const int i2 = (int)(q % FX_), j2 = (int)((q / FX_) % FY_), k = (int)(q / ((long)FX_ * FY_));
+        const int i = i2 < NXp_ ? i2 : FX_ - 1 - i2, j = j2 < NYp_ ? j2 : FY_ - 1 - j2;
+        MI[q] = PH[k * nh_ + (long)j * NX_ + i];
+      });
+      fft.forward(MI, F);
+    } else fft.forward(PH, F);
+    const real scale = (real)(1.0 / ((double)FX * FY));
     pfor(nq, LAMBDA(long m) {
       if (m == 0) { for (int k = 0; k < NZ_; k++) { F[k * nq_].re = 0; F[k * nq_].im = 0; } return; }
       const real lam = LH[m];
@@ -405,7 +467,13 @@ struct Model3D {
         F[k * nq_ + m].im -= CP[k * nq_ + m] * F[(k + 1) * nq_ + m].im;
       }
     });
-    fft.inverse(F, PH);
+    if (open) {   // back from the mirrored grid; the boundary column and row copy their neighbors (no flow through the sides' faces)
+      fft.inverse(F, MI);
+      pfor3(NX, NY, NZ, LAMBDA(int i, int j, int k, long idx) {
+        const int ii = i < NXp_ ? i : NXp_ - 1, jj = j < NYp_ ? j : NYp_ - 1;
+        PH[idx] = MI[((long)k * FY_ + jj) * FX_ + ii];
+      });
+    } else fft.inverse(F, PH);
     // all three gradients in one pass
     pfor3(NX, NY, NZ, LAMBDA(int i, int j, int k, long idx) {
       const long r = k * nh_ + (long)j * NX_, rm = k * nh_ + (long)(wrp(j - 1, pY)) * NX_;
@@ -414,16 +482,30 @@ struct Model3D {
       V[idx] -= cdt * (ph - PH[rm + i]) * idx1;
       if (k > 0) W[idx] -= cdt * (ph - PH[idx - nh_]) * IZW[k];
     });
-    if (NZ > 1) {   // remove any level-mean w (the m = 0 mode is not touched by the solve)
+    if (NZ > 1 && !open) {   // remove any level-mean w (the m = 0 mode is not touched by the solve)
       level_sum(NZ - 1, nh, LAMBDA(int k, long q) { return W[(k + 1) * nh_ + q]; }, LV);
       const real inh = (real)(1.0 / nh);
       pfor3(NX, NY, NZ - 1, LAMBDA(int i, int j, int k, long q) { W[q + nh_] -= LV[k] * inh; });
+    }
+    if (NZ > 1 && open) {
+      // the level-mean w (not touched by the solve) from what flows in and out through the sides: the mean w at
+      // the top of level k = at its bottom minus its net outflow per area (0 at the top: the flows are balanced)
+      float* LO = lsd;
+      level_sum(NZ, nh, LAMBDA(int k, long q) { return (float)sideFlux(U, V, k, q, NX_, NXp_, NYp_, nh_); }, LO);
+      level_sum(NZ - 1, nh, LAMBDA(int k, long q) {
+        const int i = (int)(q % NX_), j = (int)(q / NX_); return i < NXp_ && j < NYp_ ? (float)W[(k + 1) * nh_ + q] : 0.f; }, LV);
+      const real inA = (real)(1.0 / ((double)NXp * NYp)), dxr = (real)dx; const int NZ_ = NZ; const real* IZC = idzc;
+      pfor(1, LAMBDA(long) {   // LO[k] becomes the change of the level-mean w that level k + 1 needs
+        real wb = 0;
+        for (int k = 0; k < NZ_ - 1; k++) { wb -= (real)LO[k] * inA / (dxr * IZC[k]); LO[k] = (float)(wb - LV[k] * inA); }   // outflow * dx * dz / area
+      });
+      pfor3(NX, NY, NZ - 1, LAMBDA(int i, int j, int k, long q) { W[q + nh_] += LO[k]; });
     }
   }
 
   // cell-centered winds (for the turbulence model and the output)
   void centers(const real* U, const real* V, const real* W) {
-    const int NX_ = NX, pX = NX, pY = NY; const long nh_ = nh;
+    const int NX_ = NX, pX = PX, pY = PY; const long nh_ = nh;
     real* UC = uc; real* VC = vc; real* WC = wc;
     pfor3(NX, NY, NZ, LAMBDA(int i, int j, int k, long idx) {
       const long rem = idx - k * nh_; (void)rem;
@@ -443,7 +525,7 @@ struct Model3D {
     const real kc = (real)p.kconst;
     real* KK = K;
     if (p.sgs < 0.5) { pfor(n, LAMBDA(long i) { KK[i] = kc; }); maxK = p.kconst; return; }
-    const int NX_ = NX, NZ_ = NZ, pX = NX, pY = NY; const long nh_ = nh;
+    const int NX_ = NX, NZ_ = NZ, pX = PX, pY = PY; const long nh_ = nh;
     const real dx_ = (real)dx, cs2 = (real)(p.cs * p.cs), Pr = (real)p.pr, n2 = (real)p.n2;
     const real* UC = uc; const real* VC = vc; const real* WC = wc; const real *ZC = zcen, *IZC = idzc;
     pfor3(NX, NY, NZ, LAMBDA(int i, int j, int k, long idx) {
@@ -476,7 +558,7 @@ struct Model3D {
     if (slow) { centers(U, V, W); computeK(B); }
     const real c = (real)c_; const bool clampF = clampFog;
     const real *U0 = u, *V0 = v, *W0 = w, *B0 = b, *TR0 = tr;
-    const int NX_ = NX, NZ_ = NZ, pX = NX, pY = NY; const long nh_ = nh;
+    const int NX_ = NX, NZ_ = NZ, pX = PX, pY = PY; const long nh_ = nh;
     const int o = ord; const real f = (real)p.fcor, N2 = (real)p.n2, iPr = (real)(1 / p.pr);
     const real *IZC = idzc, *IZW = idzw, *CDM = cdm;
     const real k6 = dt_ > 0 ? (real)(p.kdiff6 / dt_) : R(0);
@@ -604,7 +686,7 @@ struct Model3D {
     if (!first && (p.fog_mode < 0.5 || tnow - fogUpdated < 1.0)) return;
     fogUpdated = tnow;
     if (p.fog_mode < 0.5) { for (long q = 0; q < nh; q++) fogxyH[q] = 1 - edgeH[q]; to_dev(fogxy, fogxyH.data(), nh); return; }
-    const double band = p.edge * std::min(Lx, Ly);
+    const double band = open ? 0 : p.edge * std::min(Lx, Ly);
     auto spawn = [&](double t0) {
       Patch a; a.r = p.fog_patch_size * 1000 * (0.6 + 0.8 * prng.next()); a.life = p.fog_patch_life * (0.6 + 0.8 * prng.next());
       const double mxp = std::max(0.0, Lx - 2 * band - 2 * a.r), myp = std::max(0.0, Ly - 2 * band - 2 * a.r);
@@ -635,9 +717,9 @@ struct Model3D {
     updateFogSources(t, false);
     dt = computeDt();
     // RK3 (Wicker-Skamarock): q1 = q + dt/3 T(q), q2 = q + dt/2 T(q1), q = q + dt T(q2)
-    stage(u, v, w, b, tr, dt, true, false, dt / 3, u1, v1, w1, b1, tr1, false);    project(u1, v1, w1, dt / 3);
-    stage(u1, v1, w1, b1, tr1, dt, false, false, dt / 2, u2, v2, w2, b2, tr2, false); project(u2, v2, w2, dt / 2);
-    stage(u2, v2, w2, b2, tr2, dt, false, true, dt, u, v, w, b, tr, true);          project(u, v, w, dt);
+    stage(u, v, w, b, tr, dt, true, false, dt / 3, u1, v1, w1, b1, tr1, false);    applySides(u1, v1, w1, b1, tr1); project(u1, v1, w1, dt / 3);
+    stage(u1, v1, w1, b1, tr1, dt, false, false, dt / 2, u2, v2, w2, b2, tr2, false); applySides(u2, v2, w2, b2, tr2); project(u2, v2, w2, dt / 2);
+    stage(u2, v2, w2, b2, tr2, dt, false, true, dt, u, v, w, b, tr, true);          applySides(u, v, w, b, tr);      project(u, v, w, dt);
     t += dt; nstep++;
     if (!(maxU < 1e6 && maxW < 1e6)) blown = true;
   }
@@ -645,7 +727,7 @@ struct Model3D {
   // Cell-centered vertical vorticity (1/s) of the current state, in v2 (u2 is scratch). Both are RK
   // buffers, free between steps, so the result is valid until the next step.
   const real* centerVorticity() {
-    const int NX_ = NX, pX = NX, pY = NY; const long nh_ = nh;
+    const int NX_ = NX, pX = PX, pY = PY; const long nh_ = nh;
     const real idx1 = (real)(1 / dx); const real *U = u, *V = v; real* CZ = u2; real* ZC = v2;
     pfor3(NX, NY, NZ, LAMBDA(int i, int j, int k, long idx) {   // at the cell corners
       const long r = k * nh_ + (long)j * NX_, rm = k * nh_ + (long)(wrp(j - 1, pY)) * NX_;
@@ -662,7 +744,7 @@ struct Model3D {
   // zvort, winterp, wspd, uinterp, vinterp, prspert, thpert, fog, kmh
   void makeFrame() {
     centers(u, v, w); maxima(u, v, w);
-    const int NX_ = NX, pX = NX, pY = NY; const long nh_ = nh, n_ = n;
+    const int NX_ = NX, pX = PX, pY = PY; const long nh_ = nh, n_ = n;
     const real idx1 = (real)(1 / dx), um = (real)umove, vm = (real)vmove;   // output winds are ground-relative
     const real *U = u, *V = v, *UC = uc, *VC = vc, *WC = wc, *B = b, *BF = bf, *TR = tr, *KK = K, *PH = phi;
     real* CZ = u2;   // scratch: the second RK buffer is free between steps

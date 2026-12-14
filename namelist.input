@@ -11,7 +11,8 @@
   ny           = 300,           ! Grid points in y  (CM1: ny)
   nz           = 100,           ! Grid points in height  (CM1: nz)
   L            = 4,             ! Domain width in x (dy = dx, so y width = L*ny/nx) [km]  (CM1: nx*dx)
-  edge         = 0.12,          ! Open sides: width of the edge zone where the storm's flow fades out as it leaves (fraction of domain width; 0 = wrap around)
+  sides        = 'open',        ! Sides of the domain: open (flow leaves and enters freely) or wrap (what leaves one side comes back in the other): open wrap
+  edge         = 0.12,          ! Wrap sides only: width of the edge zone where the storm's flow fades out before it wraps around (fraction of domain width; 0 = none)
   H            = 2,             ! Domain depth [km]  (CM1: nz*dz)
   dz_bot       = 0,             ! Lowest level thickness; levels grow to the top (0 = auto: 0.4 x H/nz; H/nz = even) [m]  (CM1: str_bot)
   timax        = 60,            ! Run length [min]  (CM1: timax)
