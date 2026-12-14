@@ -29,7 +29,7 @@
 #include <iostream>
 #include <string>
 
-static const char* VL_VERSION = "3.1";
+static const char* VL_VERSION = "3.2";
 static volatile sig_atomic_t g_stop = 0;
 static bool g_noNc = false;   // --no-nc: skip the NetCDF file (and the VisIt files that open it)
 // continuing a run: the restart file, and the settings it was made with (some can't change)
