@@ -453,12 +453,35 @@ HD inline float traceBuildings(const LandView& L, float ox, float oy, float oz, 
 }
 
 // ------------------------------------------------------------ the ground ----
-// fine grass and soil texture, faded out when a pixel covers more than the detail
-HD inline float fineTex(float x, float y, float pw, uint32_t sd) {
-  float t = 0;
-  if (pw < 2.f) t += 0.10f * (vnoise2(x / 0.9f, y / 0.9f, sd ^ 0x0f0fu) - 0.5f) * smooth01(2.f, 0.6f, pw);
-  if (pw < 0.5f) t += 0.12f * (hf(thash((uint32_t)(int)floorf(x * 5), (uint32_t)(int)floorf(y * 5), sd ^ 0xf0f0u)) - 0.5f) * smooth01(0.5f, 0.15f, pw);
-  return t;
+// Smooth noise in octaves from wl0 down to wlMin, each one faded out as it gets smaller than about
+// three pixels (pw: pixel size in m), so the texture never turns into grain or shimmers as the
+// camera moves. Octaves are turned against each other to hide the lattice. About -0.5..0.5.
+HD inline float aaNoise(float x, float y, float pw, float wl0, float wlMin, float gain, uint32_t sd) {
+  const float cr[6] = { 1.f, 0.8090f, 0.3090f, -0.3090f, -0.8090f, 0.5878f }, sr[6] = { 0.f, 0.5878f, 0.9511f, 0.9511f, 0.5878f, -0.8090f };
+  float s = 0, a = 1, wl = wl0;
+  for (int o = 0; o < 10 && wl >= wlMin; o++) {
+    const float f = smooth01(0.7f, 0.3f, pw / wl);
+    if (f <= 0) break;
+    const float c = cr[o % 6], sn = sr[o % 6], X = (c * x - sn * y) / wl, Y = (sn * x + c * y) / wl;
+    s += a * f * (vnoise2(X + 17.3f * o, Y - 9.1f * o, sd + 7919u * (uint32_t)o) - 0.5f);
+    a *= gain; wl *= 0.5f;
+  }
+  return s;
+}
+
+// grass: drier and lusher stretches (~400 m), patches and clumps down to ~0.3 m in both
+// brightness and color, a few worn spots of bare soil
+HD inline void grassColor(float x, float y, float pw, uint32_t sd, float& r, float& g, float& b) {
+  const float f1 = vnoise2(x / 420.f, y / 420.f, sd ^ 0x1234u);
+  const float clump = aaNoise(x, y, pw, 48.f, 0.3f, 0.62f, sd ^ 0x5678u);   // light and shade
+  const float hue = aaNoise(x, y, pw, 16.f, 0.4f, 0.58f, sd ^ 0x2468u);     // lush or dry
+  const float fine = aaNoise(x * 0.6f, y * 2.2f, pw * 0.6f, 2.5f, 0.25f, 0.7f, sd ^ 0x1717u);   // tufts, combed one way
+  float dry = 0.15f + 0.6f * smooth01(0.5f, 0.9f, f1) + 0.55f * hue; dry = dry < 0 ? 0.f : (dry > 1 ? 1.f : dry);
+  const float bright = 0.92f + 0.32f * clump + 0.22f * fine;
+  r = (62 + 40 * dry) * bright; g = (84 + 14 * dry) * bright; b = (46 + 14 * dry) * bright;
+  const float worn = vnoise2(x / 23.f + 3.1f, y / 23.f - 7.7f, sd ^ 0x7531u);   // bare, trampled spots
+  if (worn > 0.82f) { const float a = 0.55f * smooth01(0.82f, 0.95f, worn) * (0.8f + 0.4f * aaNoise(x, y, pw, 3.f, 0.3f, 0.6f, sd ^ 0x8642u));
+    r += a * (104 - r); g += a * (90 - g); b += a * (66 - b); }
 }
 
 // the countryside (fields, water, roads) at (x, y) over the grass color already in r, g, b.
@@ -483,13 +506,16 @@ HD inline void landColor(const LandView& L, float x, float y, float pw, float co
   } else if (F.crop == 3) {   // plowed: brown furrows
     const float row = 0.5f + 0.5f * sinf(rc * 6.98f), c = smooth01(0.55f, 0.22f, pw);
     const float m = (1 - 0.22f * c * row) * tone; fr = 92 * m; fg = 76 * m; fb = 60 * m;
-    if (pw < 0.4f && hf(thash((uint32_t)(int)floorf(x * 4), (uint32_t)(int)floorf(y * 4), sd)) > 0.96f) { fr = 140; fg = 130; fb = 118; }   // stones
+    const float cl = aaNoise(x, y, pw, 6.f, 0.3f, 0.6f, sd ^ 0x99u); fr *= 1 + 0.4f * cl; fg *= 1 + 0.4f * cl; fb *= 1 + 0.4f * cl;   // clods
   } else if (F.crop == 4) {   // cut hay: pale, with mowing stripes
     const float st = fmodf(fabsf(rc), 12.f) < 6.f ? 1.f : 0.f, c = smooth01(5.f, 2.f, pw);
     const float m = tone * (1 + 0.06f * c * (st - 0.5f)); fr = 128 * m; fg = 128 * m; fb = 80 * m;
   } else if (F.crop == 0) {   // pasture: greener, mottled
     fr = r * 0.92f * tone; fg = g * 1.04f * tone; fb = b * 0.95f * tone;
   } else { fr = r * tone; fg = g * tone; fb = b * tone; }
+  if (F.crop >= 1 && F.crop <= 4) {   // uneven growth, wheel marks, damp spots
+    const float tx = 1 + 0.4f * aaNoise(x, y, pw, 24.f, 0.3f, 0.6f, F.id ^ 0x3c3cu); fr *= tx; fg *= tx; fb *= tx;
+  }
   r = fr + edgeGrass * (r * 0.85f - fr); g = fg + edgeGrass * (g * 0.9f - fg); b = fb + edgeGrass * (b * 0.85f - fb);
   // rivers and ponds
   float shore; const int wet = waterAt(x, y, sd, shore);
@@ -620,12 +646,7 @@ HD inline void groundColor(const TerrainView& T, float x, float y, float pw, flo
     const float line = (mx < 4 || mx > 246 || my < 4 || my > 246) ? 1.f : 0.f;
     r = 24 + 14 * line; g = 27 + 16 * line; b = 32 + 20 * line;
   } else {
-    // grass: fields of slightly different green (~400 m), patchy (~40 m), fine texture (~4 m)
-    const float f1 = vnoise2(x / 420.f, y / 420.f, T.seed ^ 0x1234u), f2 = vnoise2(x / 37.f, y / 37.f, T.seed ^ 0x5678u);
-    const float f3 = pw < 6 ? vnoise2(x / 3.7f, y / 3.7f, T.seed ^ 0x9abcu) : 0.5f;
-    const float bright = 0.78f + 0.22f * f2 + 0.16f * (f3 - 0.5f) + fineTex(x, y, pw, T.seed);
-    const float dry = smooth01(0.55f, 0.9f, f1);   // some fields drier, more yellow
-    r = (62 + 34 * dry) * bright; g = (84 + 12 * dry) * bright; b = (44 + 8 * dry) * bright;
+    grassColor(x, y, pw, T.seed, r, g, b);
     if (T.L.fields) landColor(T.L, x, y, pw, cosv, r, g, b);
   }
   if (T.L.city) townGround(T.L, x, y, pw, r, g, b);
