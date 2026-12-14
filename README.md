@@ -66,8 +66,12 @@ prints plain text instead. After a run it goes back to the menu with the same se
 
 ## Terrain
 
-- `ground = 'grass'` (default): grass fields under a stormy sky in the fog and damage movies.
-  `'grid'` gives the old dark ground with a 250 m grid.
+- `ground = 'grass'` (default): countryside under a stormy sky in the fog and damage movies,
+  all generated from `seed`: farm fields with their own crops (wheat with tramlines, corn
+  rows, plowed furrows, cut hay, pasture), hedgerows, paved country roads and dirt tracks,
+  rivers and ponds. Up close it shows finer grass, soil and stones. Water counts as smooth
+  ground in the surface drag. `'plain'`: just grass. `'grid'`: the old dark ground with a
+  250 m grid.
 - `trees = 'yes'` (default): a forest of conifers and broadleaf trees, one tree every ~7 m.
   - `tree_layout = 'patches'` (default): forest patches with open fields between them;
     `tree_cover` is the fraction of the ground in forest, `tree_patch_size` how big the
@@ -88,6 +92,25 @@ prints plain text instead. After a run it goes back to the menu with the same se
     than real trees need (20 m/s by default; 38 m/s in `translate` and `spindown`, whose
     vortex is stronger). With `tree_gusts = 'off'` use about 0.6 times these.
 
+## Towns
+
+`city = 'yes'` adds towns, about one every `town_spacing` km (2.5), each of a random kind:
+hamlets and villages of ranch houses, towns with a strip of shops and offices, and small
+cities with a modern downtown: glass towers (the tallest around 200 m), offices with ribbon
+windows, parking garages and parking lots full of cars, apartments, and big-box stores
+toward the edge. Streets run on a grid turned at a random angle for each town.
+
+- The buildings slow the wind: drag up to their height, and a rougher ground (z0 of about a
+  tenth of their height) in the surface drag.
+- A house loses its roof when the wind at its roof (with gusts, like the trees) passes
+  `city_break` (each house +-25%), and is destroyed at 1.7 times that. Bigger buildings are
+  stronger: offices and apartments 1.4 to 2 times, garages and towers 3 times. A torn-off
+  roof shows the rooms below; a destroyed building is a heap of rubble with debris around.
+- `city_debris` pieces (boards, shingles, siding, insulation) fly from each destroyed
+  building, a third of that from a torn-off roof.
+- The time series has `buildings_hit` (roof off or worse) and `buildings_destroyed`; the
+  damage movie shows them too.
+
 ## Restart files
 
 Every run writes a restart file at the end, also when stopped with Ctrl+C:
@@ -98,7 +121,7 @@ winds and fog, the fog patches, the trees and debris, and the swath.
 To continue a run, use **Continue a run from a restart file** in the menu (you can drag the
 file into the window), set `timax` (the total run length, so past the restart time) and
 change any other setting, or run `VL.exe --restart FILE.vlr --namelist [file]`. The grid (with `dz_bot`),
-`follow_domain`, `seed` and the tree layout can't change. The continued run gets its own
+`follow_domain`, `seed`, `ground`, the tree layout and the towns can't change. The continued run gets its own
 folder, and its time carries on from the restart time. Continuing gives the same result as
 running straight through.
 

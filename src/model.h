@@ -146,6 +146,8 @@ struct Model3D {
   double dzmin = 0;
   real *cda = 0, *caz = 0;   // canopy drag: Cd*a*cover per column (1/m), and the fraction of each level inside the canopy
   bool canopy = false;       // set by the terrain when there is canopy drag
+  real *cdb = 0, *cbh = 0;   // buildings: Cd * frontal area density per column (1/m), and their mean height (m)
+  bool bldg = false;         // set by the terrain when there are buildings
   typedef FogPatch Patch;
   std::vector<Patch> patches; std::vector<real> edgeH, fogxyH; Mulberry32 prng{ 1 }; double fogUpdated = -1e30;
   cplx* ft = 0; float* lev = 0; float* fbuf = 0;
@@ -157,8 +159,8 @@ struct Model3D {
   // memory needed on the device (bytes): model arrays, output buffer, cuFFT work area
   static double deviceBytes(const Params& q) {
     const double c = q.nx * q.ny * q.nz, cw = q.nx * q.ny * (q.nz + 1);
-    const double cells = q.trees > 0.5 ? std::min(16e6, pow(4000 * q.L / 7.0, 2) * std::max(1.0, q.ny / q.nx)) : 0;   // tree cells (the domain and its scenery), 5 bytes each
-    return (24 * c + 5 * cw) * sizeof(real) + 9 * c * 4 + FFT2Batch::workBytes((int)q.nx, (int)q.ny, (int)q.nz) + cells * 5 + (1 << 18) * 33.0;
+    const double cells = q.trees > 0.5 || q.city > 0.5 ? std::min(16e6, pow(4000 * q.L / 7.0, 2) * std::max(1.0, q.ny / q.nx)) : 0;   // tree cells (the domain and its scenery), 5 bytes each
+    return (24 * c + 5 * cw + 2 * q.nx * q.ny) * sizeof(real) + 9 * c * 4 + FFT2Batch::workBytes((int)q.nx, (int)q.ny, (int)q.nz) + cells * 5 + (1 << 18) * 33.0;
   }
 
   // rs: continue from a restart (the state replaces the initial conditions)
@@ -183,7 +185,7 @@ struct Model3D {
     fbuf = dalloc<float>(9 * n);
     Ub = dalloc<real>(NZ); rdc = dalloc<real>(NZ); rdw = dalloc<real>(NZ + 1); lamH = dalloc<real>(nq);
     fogz = dalloc<real>(NZ); fogev = dalloc<real>(NZ); edge = dalloc<real>(nh); fogxy = dalloc<real>(nh);
-    cda = dalloc<real>(nh); caz = dalloc<real>(NZ); canopy = false;
+    cda = dalloc<real>(nh); caz = dalloc<real>(NZ); canopy = false; cdb = dalloc<real>(nh); cbh = dalloc<real>(nh); bldg = false;
     idzc = dalloc<real>(NZ); idzw = dalloc<real>(NZ + 1); zcen = dalloc<real>(NZ); alz = dalloc<real>(NZ); auz = dalloc<real>(NZ); cdm = dalloc<real>(nh);
     zlutC = dalloc<float>(1025); zlutW = dalloc<float>(1025);
     fft.init(NX, NY, NZ);
@@ -222,7 +224,7 @@ struct Model3D {
 
   void release() {
     real** a[] = { &u, &v, &w, &b, &tr, &u1, &v1, &w1, &b1, &tr1, &u2, &v2, &w2, &b2, &tr2, &su, &sv, &sw, &sb, &st,
-                   &uc, &vc, &wc, &K, &phi, &bf, &cpz, &Ub, &rdc, &rdw, &lamH, &fogz, &fogev, &edge, &fogxy, &cda, &caz,
+                   &uc, &vc, &wc, &K, &phi, &bf, &cpz, &Ub, &rdc, &rdw, &lamH, &fogz, &fogev, &edge, &fogxy, &cda, &caz, &cdb, &cbh,
                    &idzc, &idzw, &zcen, &alz, &auz, &cdm };
     for (auto q : a) dfree(*q);
     dfree(zlutC); dfree(zlutW);
@@ -447,7 +449,7 @@ struct Model3D {
     const real *KK = K, *BF = bf, *UB = Ub, *RDC = rdc, *RDW = rdw, *FZ = fogz, *FE = fogev, *EG = edge, *FXY = fogxy;
     const real itau = (real)(1 / p.fog_time), iedge = (real)(dt_ > 0 ? std::min(1.0 / 8, 0.5 / dt_) : 1.0 / 8), iburn = p.fog_mode > 0.5 ? (real)(1 / p.fog_patch_life) : R(0);
     real *SU = su, *SV = sv, *SW = sw, *SB = sb, *ST = st;
-    const real *CDA = canopy ? cda : nullptr, *CAZ = caz;
+    const real *CDA = canopy ? cda : nullptr, *CAZ = caz, *CDB = bldg ? cdb : nullptr, *CBH = cbh, *ZCN = zcen;
     const real rlim = dt_ > 0 ? (real)(0.8 / dt_) : R(1e30);   // canopy drag can't more than stop the wind in a step
     // ---- u (west face), v (south face), scalars (center) ----
     pfor3(NX, NY, NZ, LAMBDA(int i, int j, int k, long idx) {
@@ -472,6 +474,13 @@ struct Model3D {
           const real ug = uu + um, vg = vu + vm, cdk = R(0.5) * (CDA[rem] + CDA[(long)j * NX_ + iw]) * CAZ[k];
           real rt = cdk * std::sqrt(ug * ug + vg * vg); if (rt > rlim) rt = rlim; s -= rt * ug;
         }
+        if (CDB) {   // buildings: form drag up to their height
+          const long c2 = (long)j * NX_ + iw; const real cb = R(0.5) * (CDB[rem] + CDB[c2]);
+          if (cb > 0) {
+            real fr = (R(0.5) * (CBH[rem] + CBH[c2]) - (ZCN[k] - R(0.5) / izc)) * izc; fr = fr < 0 ? R(0) : (fr > 1 ? R(1) : fr);
+            const real ug = uu + um, vg = vu + vm; real rt = cb * fr * std::sqrt(ug * ug + vg * vg); if (rt > rlim) rt = rlim; s -= rt * ug;
+          }
+        }
         SU[idx] = s;
       }
       DU[idx] = U0[idx] + c * (-adv + f * (vu - vb) + SU[idx]);
@@ -490,6 +499,13 @@ struct Model3D {
         if (CDA && CAZ[k] > 0) {
           const real ug = uv + um, vg = vv + vm, cdk = R(0.5) * (CDA[rem] + CDA[(long)(wrp(j - 1, pY)) * NX_ + i]) * CAZ[k];
           real rt = cdk * std::sqrt(ug * ug + vg * vg); if (rt > rlim) rt = rlim; s -= rt * vg;
+        }
+        if (CDB) {
+          const long c2 = (long)(wrp(j - 1, pY)) * NX_ + i; const real cb = R(0.5) * (CDB[rem] + CDB[c2]);
+          if (cb > 0) {
+            real fr = (R(0.5) * (CBH[rem] + CBH[c2]) - (ZCN[k] - R(0.5) / izc)) * izc; fr = fr < 0 ? R(0) : (fr > 1 ? R(1) : fr);
+            const real ug = uv + um, vg = vv + vm; real rt = cb * fr * std::sqrt(ug * ug + vg * vg); if (rt > rlim) rt = rlim; s -= rt * vg;
+          }
         }
         SV[idx] = s;
       }

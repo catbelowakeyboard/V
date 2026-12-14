@@ -11,7 +11,7 @@
 #pragma once
 #include "backend.h"
 #include "model.h"
-#include "trees.h"
+#include "land.h"
 #include <algorithm>
 #include <vector>
 
@@ -21,7 +21,15 @@ struct TerrainState {
   std::vector<unsigned char> st; std::vector<float> dir;
   unsigned cnt = 0; long np = 0;
   std::vector<float> px, py, pz, pvx, pvy, pvz, pvt, psz; std::vector<unsigned char> pst, pk;
+  std::vector<unsigned char> bst;   // building states
 };
+
+// smooth noise with 4 octaves, 0..1 (where the forest patches are)
+HD inline float fbm4(float x, float y, uint32_t seed) {
+  float s = 0, a = 0.5f, f = 1;
+  for (int o = 0; o < 4; o++) { s += a * vnoise2(x * f, y * f, seed + 101u * o); a *= 0.5f; f *= 2.03f; }
+  return s / 0.9375f;
+}
 
 // periodic trilinear sample of a staggered field at fractional indices (gi, gj, gk) of its own points
 HD inline float sampleStag(const real* F, int NX, int NY, int NZl, float gi, float gj, float gk) {
@@ -56,13 +64,16 @@ struct Terrain {
   unsigned char* st = nullptr; float* dir = nullptr;
   float *px = 0, *py = 0, *pz = 0, *pvx = 0, *pvy = 0, *pvz = 0, *pvt = 0, *psz = 0; unsigned char *pst = 0, *pk = 0; unsigned* cnt = 0;
   double nextCanopy = -1e30;
+  // towns: per town cell the first entry of its lots (or -1); per entry its town cell and building state
+  int* tbase = nullptr; int* bown = nullptr; unsigned char* bst = nullptr; long nB = 0, nBuild = 0;
 
   // tEnd: end of the run (s), for the ground the domain covers when it follows the storm
   void init(const Params& prm, Model3D& m, double tEnd, const TerrainState* rs = nullptr) {
-    p = prm; on = p.trees > 0.5;
-    view = TerrainView(); view.grass = p.ground < 0.5;
-    if (!on) return;
+    p = prm; on = p.trees > 0.5 || p.city > 0.5;
+    view = TerrainView(); view.grass = fabs(p.ground - 1) > 0.5;   // 'grass' (countryside) or 'plain'; not 'grid'
     seed = (uint32_t)llround(p.seed) * 2654435761u + 99991u;
+    view.seed = seed; view.L.fields = p.ground < 0.5; view.L.seed = seed ^ 0x1a2b3c4du;
+    if (!on) return;
     cs = 7;
     const double M = 1.5 * std::max(m.Lx, m.Ly), tr = m.umove * tEnd;   // scenery out to the horizon
     double xa = std::min(0.0, tr) - M, xb = m.Lx + std::max(0.0, tr) + M, ya = -M, yb = m.Ly + M;
@@ -70,37 +81,72 @@ struct Terrain {
     if (cells > 16e6) cs *= sqrt(cells / 16e6);   // very large domains: fewer, bigger tree cells
     GI0 = (int)floor(xa / cs); GJ0 = (int)floor(ya / cs); TW = (int)ceil(xb / cs) - GI0; TH = (int)ceil(yb / cs) - GJ0;
     const long nt = (long)TW * TH;
-    // where the forest is: everywhere, or patches from smooth noise, with the cover fraction asked for
-    std::vector<unsigned char> hs(nt, 0); std::vector<float> hd(nt, 0);
-    const bool patches = p.tree_layout < 0.5;
-    const double S = p.tree_patch_size * 1000;
-    auto fbm = [&](double x, double y) {
-      double s = 0, a = 0.5, f = 1;
-      for (int o = 0; o < 4; o++) { s += a * vnoise2((float)(x * f), (float)(y * f), seed + 101u * o); a *= 0.5; f *= 2.03; }
-      return s / 0.9375;
-    };
-    double thr = 0;
+    // towns: the town cells over the same ground, and an entry for every lot of every town
+    LandView& L = view.L;
+    if (p.city > 0.5) {
+      const double TC = p.town_spacing * 1000;
+      L.TC = (float)TC; L.TI0 = (int)floor(xa / TC); L.TJ0 = (int)floor(ya / TC);
+      L.TNW = (int)ceil(xb / TC) - L.TI0; L.TNH = (int)ceil(yb / TC) - L.TJ0;
+      std::vector<int> tb((size_t)L.TNW * L.TNH, -1), own; long nb = 0;
+      for (int b = 0; b < L.TNH; b++) for (int a = 0; a < L.TNW; a++) {
+        Town T; if (!townAt(L.TC, L.seed, a + L.TI0, b + L.TJ0, T)) continue;
+        const long cntL = 4L * T.n * T.n; if (nb + cntL > 50000000L) continue;
+        tb[(size_t)b * L.TNW + a] = (int)nb; own.insert(own.end(), (size_t)cntL, b * L.TNW + a); nb += cntL;
+      }
+      nB = nb;
+      tbase = dalloc<int>(tb.size()); to_dev(tbase, tb.data(), tb.size());
+      bown = dalloc<int>(std::max(nB, 1L)); bst = dalloc<unsigned char>(std::max(nB, 1L));
+      if (nB) to_dev(bown, own.data(), nB);
+      L.city = 1; L.tbase = tbase; L.bst = bst; L.hmax = 250;
+      const LandView LV = L; const int* OWN = bown; unsigned char* BST = bst;
+      if (nB) pfor(nB, LAMBDA(long e) {
+        const int q = OWN[e]; Town T; townAt(LV.TC, LV.seed, q % LV.TNW + LV.TI0, q / LV.TNW + LV.TJ0, T);
+        const long loc = e - LV.tbase[q]; const int w2 = 2 * T.n;
+        Bldg B; BST[e] = lotBuilding(T, LV.seed, LV.fields, (int)(loc % w2) - T.n, (int)(loc / w2) - T.n, B) ? 1 : 0;
+      });
+      if (rs && rs->bst.size() == (size_t)nB && nB) to_dev(bst, rs->bst.data(), nB);   // continuing: the damage stays
+      nBuild = nB ? (long)reduce(nB, RSUM, LAMBDA(long e) { return (double)(BST[e] != 0); }) : 0;
+      m.bldg = true;
+    }
+    // where the forest is: everywhere, or patches from smooth noise, with the cover fraction asked for;
+    // no trees on roads, water, streets and buildings; hedgerows along some fields, trees in yards
+    const bool patches = p.tree_layout < 0.5, trees = p.trees > 0.5;
+    const float S = (float)(p.tree_patch_size * 1000);
+    float thr = 0;
     if (patches) {   // the noise level that leaves tree_cover of the ground in forest (same sample every time)
-      std::vector<double> sm(8192); Mulberry32 r(seed ^ 0xabcdefu);
-      for (auto& v : sm) v = fbm((r.next() - 0.5) * 400, (r.next() - 0.5) * 400);
+      std::vector<float> sm(8192); Mulberry32 r(seed ^ 0xabcdefu);
+      for (auto& v : sm) { const float a = (float)((r.next() - 0.5) * 400); v = fbm4(a, (float)((r.next() - 0.5) * 400), seed); }
       std::sort(sm.begin(), sm.end());
       thr = sm[std::min((size_t)(sm.size() - 1), (size_t)((1 - p.tree_cover) * sm.size()))];
     }
-    for (int cj = 0; cj < TH; cj++) for (int ci = 0; ci < TW; ci++) {
-      const int gi = ci + GI0, gj = cj + GJ0;
-      double dens = 0.93;
-      if (patches) dens *= smooth01((float)(thr - 0.02), (float)(thr + 0.02), (float)fbm((gi + 0.5) * cs / S, (gj + 0.5) * cs / S));
-      if (hf(thash((uint32_t)gi, (uint32_t)gj, seed ^ 0x3c6ef372u)) < dens) hs[(long)cj * TW + ci] = 1;
+    st = dalloc<unsigned char>(nt); dir = dalloc<float>(nt);
+    {
+      const LandView LV = L; const int TW_ = TW, GI0_ = GI0, GJ0_ = GJ0; const uint32_t sd = seed;
+      const float csf = (float)cs, th = (float)p.tree_height; unsigned char* ST = st; float* DIR = dir;
+      const bool land = LV.fields || LV.city;
+      pfor(nt, LAMBDA(long q) {
+        const int gi = (int)(q % TW_) + GI0_, gj = (int)(q / TW_) + GJ0_;
+        unsigned char v = 0;
+        if (trees) {
+          float dens = 0.93f;
+          if (patches) dens *= smooth01(thr - 0.02f, thr + 0.02f, fbm4((gi + 0.5f) * csf / S, (gj + 0.5f) * csf / S, sd));
+          if (land) { const TreeGeom g = treeGeom(gi, gj, csf, th, sd); dens = landTreeDensity(LV, g.x, g.y, dens); }
+          v = hf(thash((uint32_t)gi, (uint32_t)gj, sd ^ 0x3c6ef372u)) < dens ? 1 : 0;
+        }
+        ST[q] = v; DIR[q] = 0;
+      });
     }
     // continuing a run: the trees that were already down stay down (same cells)
-    if (rs && fabs(rs->cs - cs) < 1e-9) {
+    if (rs && fabs(rs->cs - cs) < 1e-9 && !rs->st.empty()) {
+      std::vector<unsigned char> hs(nt); std::vector<float> hd(nt);
+      to_host(hs.data(), st, nt); to_host(hd.data(), dir, nt);
       for (int cj = 0; cj < rs->TH; cj++) for (int ci = 0; ci < rs->TW; ci++) {
         const int a = ci + rs->GI0 - GI0, b = cj + rs->GJ0 - GJ0;
         if (a < 0 || b < 0 || a >= TW || b >= TH) continue;
         hs[(long)b * TW + a] = rs->st[(long)cj * rs->TW + ci]; hd[(long)b * TW + a] = rs->dir[(long)cj * rs->TW + ci];
       }
+      to_dev(st, hs.data(), nt); to_dev(dir, hd.data(), nt);
     }
-    st = dalloc<unsigned char>(nt); dir = dalloc<float>(nt); to_dev(st, hs.data(), nt); to_dev(dir, hd.data(), nt);
     px = dalloc<float>(NP); py = dalloc<float>(NP); pz = dalloc<float>(NP); pvx = dalloc<float>(NP); pvy = dalloc<float>(NP);
     pvz = dalloc<float>(NP); pvt = dalloc<float>(NP); psz = dalloc<float>(NP); pst = dalloc<unsigned char>(NP); pk = dalloc<unsigned char>(NP);
     cnt = dalloc<unsigned>(1);
@@ -119,14 +165,15 @@ struct Terrain {
       to_dev(m.caz, cz.data(), m.NZ); m.canopy = true;
     }
     nextCanopy = -1e30; canopyMap(m);
-    view.trees = 1; view.GI0 = GI0; view.GJ0 = GJ0; view.TW = TW; view.TH = TH; view.cs = (float)cs; view.th = (float)p.tree_height;
+    view.trees = p.trees > 0.5; view.GI0 = GI0; view.GJ0 = GJ0; view.TW = TW; view.TH = TH; view.cs = (float)cs; view.th = (float)p.tree_height;
     view.hmax = (float)(1.25 * p.tree_height + 1);   // tallest crown top: 1.3 x height x 0.96
-    view.seed = seed; view.st = st; view.dir = dir;
+    view.st = st; view.dir = dir;
     view.np = NP; view.px = px; view.py = py; view.pz = pz; view.psz = psz; view.pst = pst; view.pk = pk;
   }
 
   void release() {
     if (!on) return;
+    if (tbase) { dfree(tbase); dfree(bown); dfree(bst); tbase = nullptr; bown = nullptr; bst = nullptr; nB = 0; }
     dfree(st); dfree(dir); dfree(px); dfree(py); dfree(pz); dfree(pvx); dfree(pvy); dfree(pvz); dfree(pvt); dfree(psz); dfree(pst); dfree(pk); dfree(cnt);
     on = false;
   }
@@ -143,7 +190,9 @@ struct Terrain {
     const bool rough = p.z0 > 0;
     const float lz0 = (float)log(std::max(p.z0, 1e-5)), lzf = (float)log(p.tree_drag > 0 ? 0.3 : 1.0), lzb = (float)log(0.2);   // ln z0: ground, forest floor, broken trees
     const float lz1 = (float)log(m.zcH[0]);
-    const unsigned char* ST = st; real* CDA = m.cda; real* CDM = m.cdm;
+    const unsigned char* ST = st; real* CDA = m.cda; real* CDM = m.cdm; real* CDB = m.cdb; real* CBH = m.cbh;
+    const LandView LV = view.L; const bool city = LV.city != 0;
+    const float lzw = (float)log(2e-4);   // ln z0 of water
     pfor(m.nh, LAMBDA(long q) {
       const int i = (int)(q % NX), j = (int)(q / NX);
       const float x0 = i * dx + sx, y0 = j * dx + sy;
@@ -158,9 +207,39 @@ struct Terrain {
         area += (s == 1 ? 1.f : 0.25f) * ar; if (s == 1) as += ar; else ab += ar;
       }
       CDA[q] = (real)(drag * fminf(area * ia, 1.f));
+      // buildings whose middle is in this column: frontal area, footprint, height
+      float Af = 0, Ap = 0, Hs = 0;
+      if (city) {
+        const float TC = LV.TC;
+        for (int tj = (int)floorf(y0 / TC); tj <= (int)floorf((y0 + dx) / TC); tj++)
+          for (int ti = (int)floorf(x0 / TC); ti <= (int)floorf((x0 + dx) / TC); ti++) {
+            const int ta = ti - LV.TI0, tb = tj - LV.TJ0;
+            if (ta < 0 || tb < 0 || ta >= LV.TNW || tb >= LV.TNH || LV.tbase[(long)tb * LV.TNW + ta] < 0) continue;
+            Town T; if (!townAt(TC, LV.seed, ti, tj, T)) continue;
+            float umin = 1e30f, umax = -1e30f, vmin = 1e30f, vmax = -1e30f;
+            for (int c = 0; c < 4; c++) {
+              float uu, vv; toTown(T, x0 + (c & 1) * dx, y0 + (c >> 1) * dx, uu, vv);
+              umin = fminf(umin, uu); umax = fmaxf(umax, uu); vmin = fminf(vmin, vv); vmax = fmaxf(vmax, vv);
+            }
+            const int la = (int)floorf(umin / T.lu), lb = (int)floorf(umax / T.lu), ma = (int)floorf(vmin / T.lv), mb = (int)floorf(vmax / T.lv);
+            for (int Lj = ma < -T.n ? -T.n : ma; Lj <= mb && Lj < T.n; Lj++) for (int Li = la < -T.n ? -T.n : la; Li <= lb && Li < T.n; Li++) {
+              const unsigned char sb = lotState(LV, ti, tj, T, Li, Lj); if (!sb) continue;
+              Bldg B; if (!lotBuilding(T, LV.seed, LV.fields, Li, Lj, B)) continue;
+              damaged(B, sb);
+              float bx, by; fromTown(T, B.bu, B.bv, bx, by);
+              if (bx < x0 || bx >= x0 + dx || by < y0 || by >= y0 + dx) continue;   // count each building in one column
+              const float hg = 0.5f * (B.hw + B.hr), fa = 1.27f * (B.hu + B.hv) * hg * (sb == 3 ? 0.5f : 1.f);
+              Af += fa; Hs += fa * hg; Ap += 4 * B.hu * B.hv;
+            }
+          }
+      }
+      const float Hb = Af > 0 ? Hs / Af : 0;
+      CDB[q] = (real)(Af > 0 ? fminf(0.8f * Af * ia / Hb, 0.3f) : 0.f); CBH[q] = (real)Hb;
       if (rough) {
         float fs = fminf(as * ia, 1.f), fb = fminf(ab * ia, 1.f - fs);
-        const float lz = lz0 + fs * (lzf - lz0) + fb * (lzb - lz0);
+        float lz = lz0 + fs * (lzf - lz0) + fb * (lzb - lz0);
+        if (Af > 0) { const float fu = fminf(2.5f * Ap * ia, 1.f); lz += fu * (logf(fmaxf(0.1f * Hb, 0.05f)) - lz); }   // town: z0 ~ 0.1 x building height
+        if (LV.fields) { float sh; if (waterAt(x0 + 0.5f * dx, y0 + 0.5f * dx, LV.seed, sh)) lz = lzw; }   // smooth water
         const float a = 0.4f / fmaxf(lz1 - lz, 0.7f);
         CDM[q] = (real)(a * a);
       }
@@ -218,6 +297,51 @@ struct Terrain {
         PVX[s] = uc; PVY[s] = vc; PVZ[s] = 3.f; PST[s] = 1;
       }
     });
+    // buildings under the domain now: the roof goes at city_break (x strength), the building at 1.7 x that
+    if (nB > 0) {
+      const LandView LV = view.L; const int* OWN = bown; unsigned char* BST = bst;
+      const float cbk = (float)p.city_break; const int ndb = (int)p.city_debris;
+      pfor(nB, LAMBDA(long e) {
+        const unsigned char s0 = BST[e]; if (s0 == 0 || s0 == 3) return;
+        const int q = OWN[e]; const int ti = q % LV.TNW + LV.TI0, tj = q / LV.TNW + LV.TJ0;
+        Town T; townAt(LV.TC, LV.seed, ti, tj, T);
+        const long loc = e - LV.tbase[q]; const int w2 = 2 * T.n, Li = (int)(loc % w2) - T.n, Lj = (int)(loc / w2) - T.n;
+        float x, y; fromTown(T, (Li + 0.5f) * T.lu, (Lj + 0.5f) * T.lv, x, y);
+        if (x - sx < -50 || y - sy < -50 || x - sx > Lx + 50 || y - sy > Ly + 50) return;
+        Bldg B; if (!lotBuilding(T, LV.seed, LV.fields, Li, Lj, B)) return;
+        fromTown(T, B.bu, B.bv, x, y);
+        const float xg = x - sx, yg = y - sy;
+        if (xg < 0 || yg < 0 || xg >= Lx || yg >= Ly) return;
+        int ii = (int)(xg * idx), jj = (int)(yg * idx); if (ii > NX - 1) ii = NX - 1; if (jj > NY - 1) jj = NY - 1;
+        if (EG[(long)jj * NX + ii] > 0.5f) return;
+        const float hz = fminf(B.hr, 60.f), kz = zIndex(ZLC, hz, Hm);
+        const float uc = sampleStag(U, NX, NY, NZ, xg * idx, yg * idx - 0.5f, kz) + um, vc = sampleStag(V, NX, NY, NZ, xg * idx - 0.5f, yg * idx, kz) + vm;
+        const float spd = sqrtf(uc * uc + vc * vc);
+        const float r = hf(thash((uint32_t)e, 0x6b43a9b5u, sd ^ (0x2545f491u * (uint32_t)(sec + 1))));
+        const float gust = gusts ? spd * (1.f + 0.4f / logf(fmaxf(hz, 2.f)) * 2.4f * 2.5f * r * r) : spd;
+        const float lim = cbk * B.strength;
+        unsigned char ns = s0;
+        if (gust >= 1.7f * lim) ns = 3; else if (gust >= lim) ns = 2;
+        if (ns == s0) return;
+        BST[e] = ns;
+        // debris: shingles and boards from the roof, then everything
+        const int nd = ns == 3 ? ndb - (s0 == 2 ? ndb / 3 : 0) : ndb / 3;
+        if (nd <= 0) return;
+        const unsigned base = atomic_add_u(CNT, (unsigned)nd);
+        for (int k = 0; k < nd; k++) {
+          const unsigned id = base + (unsigned)k; const long s = (long)(id & (unsigned)(NP_ - 1));
+          const uint32_t r1 = thash(id, 53u, sd), r2 = thash(id, 59u, sd), r3 = thash(id, 61u, sd);
+          float pxp, pyp; fromTown(T, B.bu + B.hu * (2 * hf(r1) - 1), B.bv + B.hv * (2 * hf(r1 * 3u + 1u) - 1), pxp, pyp);
+          PX[s] = pxp; PY[s] = pyp;
+          PZ[s] = ns == 2 ? B.hw + (B.hr - B.hw + 0.5f) * hf(r3) : B.hr * hf(r3) + 0.5f;
+          const bool light = hf(r2) < 0.45f;   // shingles, insulation, paper; or boards and beams
+          PK[s] = 2;
+          PVT[s] = light ? 1.5f + 2.5f * hf(r2 * 5u + 1u) : 5.f + 8.f * hf(r2 * 5u + 1u);
+          PSZ[s] = light ? 0.3f + 0.4f * hf(r3 * 3u + 1u) : 0.8f + 2.2f * hf(r3 * 3u + 1u);
+          PVX[s] = uc; PVY[s] = vc; PVZ[s] = 3.f; PST[s] = 1;
+        }
+      });
+    }
     pfor(NP, LAMBDA(long s) {
       const unsigned char stt = PST[s]; if (!stt) return;
       float x = PX[s], y = PY[s], z = PZ[s];
@@ -264,6 +388,15 @@ struct Terrain {
     return reduce(NP, RSUM, LAMBDA(long q) { return (double)(PST[q] == 1); });
   }
 
+  double buildingsHit() const {   // roof torn off or destroyed
+    if (!nB) return 0;
+    const unsigned char* B = bst; return reduce(nB, RSUM, LAMBDA(long q) { return (double)(B[q] >= 2); });
+  }
+  double buildingsDestroyed() const {
+    if (!nB) return 0;
+    const unsigned char* B = bst; return reduce(nB, RSUM, LAMBDA(long q) { return (double)(B[q] == 3); });
+  }
+
   void saveState(TerrainState& s) const {
     s = TerrainState();
     if (!on) return;
@@ -274,5 +407,6 @@ struct Terrain {
     auto g = [&](std::vector<float>& h, const float* d) { h.resize(NP); to_host(h.data(), d, NP); };
     g(s.px, px); g(s.py, py); g(s.pz, pz); g(s.pvx, pvx); g(s.pvy, pvy); g(s.pvz, pvz); g(s.pvt, pvt); g(s.psz, psz);
     s.pst.resize(NP); s.pk.resize(NP); to_host(s.pst.data(), pst, NP); to_host(s.pk.data(), pk, NP);
+    s.bst.resize(nB); if (nB) to_host(s.bst.data(), bst, nB);
   }
 };

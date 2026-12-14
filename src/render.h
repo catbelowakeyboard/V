@@ -9,7 +9,7 @@
 #pragma once
 #include "backend.h"
 #include "colors.h"
-#include "trees.h"
+#include "land.h"
 #include <algorithm>
 #include <vector>
 
@@ -86,12 +86,14 @@ struct FogRenderer {
       if (ter) {   // the fog movie: grass or plain ground, trees, broken trees
         const float hr = TV.grass ? 118.f : br, hg = TV.grass ? 122.f : bg, hb = TV.grass ? 128.f : bb;   // haze
         const float tgr = dzr < 0 ? -oz / dzr : 1e30f;
-        float cr_, cg_, cb_;
-        const float tt = traceTrees(TV, ox + fsx, oy + fsy, oz, dxr, dyr, dzr, tgr, cr_, cg_, cb_);
-        if (tt < tgr) tOpaque = tt;
+        float cr_, cg_, cb_, tr_, tg_, tb_;
+        const float tbl = traceBuildings(TV.L, ox + fsx, oy + fsy, oz, dxr, dyr, dzr, tgr, pang, cr_, cg_, cb_);
+        const float tt = traceTrees(TV, ox + fsx, oy + fsy, oz, dxr, dyr, dzr, tbl, tr_, tg_, tb_);
+        if (tt < tbl) { tOpaque = tt; cr_ = tr_; cg_ = tg_; cb_ = tb_; }
+        else if (tbl < tgr) tOpaque = tbl;
         else if (dzr < 0) {
           tOpaque = tgr;
-          groundColor(TV, ox + tgr * dxr + fsx, oy + tgr * dyr + fsy, tgr * pang / sqrtf(-dzr), cr_, cg_, cb_);
+          groundColor(TV, ox + tgr * dxr + fsx, oy + tgr * dyr + fsy, tgr * pang / sqrtf(-dzr), -dzr, cr_, cg_, cb_);
         }
         if (tOpaque < 1e29f) {
           const float fade = expf(-tOpaque / 10000.f);   // stormy haze
@@ -199,7 +201,11 @@ struct FogRenderer {
         if (pxf < 0 || pyf < 0 || pxf >= W_ || pyf >= H_) return;
         const float dist = sqrtf(rx * rx + ry * ry + rz * rz), pw = dist * pang, rad = 0.5f * PS[s] / pw;
         const float a = fminf(1.f, fmaxf(2 * rad, stt == 2 ? 0.12f : 0.22f)) * (stt == 2 ? 0.7f : 0.9f);
-        const float cR = PK[s] ? 52.f : 66.f, cG = PK[s] ? 43.f : 64.f, cB = PK[s] ? 35.f : 40.f;   // branches, leaves
+        float cR = PK[s] ? 52.f : 66.f, cG = PK[s] ? 43.f : 64.f, cB = PK[s] ? 35.f : 40.f;   // branches, leaves
+        if (PK[s] == 2) {   // from buildings: wood, shingles, siding and insulation
+          const float k = hf(thash((uint32_t)s, 3u, 7u));
+          if (k < 0.45f) { cR = 118; cG = 96; cB = 72; } else if (k < 0.75f) { cR = 62; cG = 62; cB = 66; } else { cR = 196; cG = 190; cB = 176; }
+        }
         const int ri = rad > 0.7f ? (int)fminf(rad, 3.f) : 0, ci = (int)pxf, cj = (int)pyf;
         for (int b = -ri; b <= ri; b++) for (int a2 = -ri; a2 <= ri; a2++) {
           if (a2 * a2 + b * b > ri * ri) continue;

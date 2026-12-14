@@ -39,7 +39,7 @@ inline bool gets_(FILE* f, std::string& s) {
   return n == 0 || fread(&s[0], 1, (size_t)n, f) == n;
 }
 const char MAGIC[10] = "VLRESTART", END[6] = "VLEND";
-const uint32_t VERSION = 1;
+const uint32_t VERSION = 2;
 }  // namespace rst
 
 // sfc may be null (no ground movies, so no swath kept)
@@ -63,7 +63,7 @@ inline bool writeRestart(const std::string& path, const Params& p, const Model3D
     ok = ok && put(f, ts.cs) && put(f, (int32_t)ts.GI0) && put(f, (int32_t)ts.GJ0) && put(f, (int32_t)ts.TW) && put(f, (int32_t)ts.TH);
     ok = ok && putv(f, ts.st) && putv(f, ts.dir) && put(f, ts.cnt) && put(f, (int64_t)ts.np);
     ok = ok && putv(f, ts.px) && putv(f, ts.py) && putv(f, ts.pz) && putv(f, ts.pvx) && putv(f, ts.pvy) && putv(f, ts.pvz);
-    ok = ok && putv(f, ts.pvt) && putv(f, ts.psz) && putv(f, ts.pst) && putv(f, ts.pk);
+    ok = ok && putv(f, ts.pvt) && putv(f, ts.psz) && putv(f, ts.pst) && putv(f, ts.pk) && putv(f, ts.bst);
   }
   ok = ok && fwrite(END, 1, 6, f) == 6;
   ok = (fclose(f) == 0) && ok;
@@ -105,6 +105,7 @@ inline bool readRestart(const std::string& path, RestartFile& r, std::string& er
     ts.np = (long)np;
     if (!getv(f, ts.px) || !getv(f, ts.py) || !getv(f, ts.pz) || !getv(f, ts.pvx) || !getv(f, ts.pvy) || !getv(f, ts.pvz) ||
         !getv(f, ts.pvt) || !getv(f, ts.psz) || !getv(f, ts.pst) || !getv(f, ts.pk)) return fail("damaged (debris)");
+    if (!getv(f, ts.bst)) return fail("damaged (buildings)");
     if (ts.st.size() != (size_t)tw * th || ts.dir.size() != ts.st.size()) return fail("damaged (tree sizes)");
   }
   char e[6]; if (fread(e, 1, 6, f) != 6 || memcmp(e, END, 6) != 0) return fail("incomplete (the end is missing)");

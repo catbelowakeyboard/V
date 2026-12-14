@@ -34,7 +34,8 @@ static volatile sig_atomic_t g_stop = 0;
 static bool g_noNc = false;   // --no-nc: skip the NetCDF file (and the VisIt files that open it)
 // continuing a run: the restart file, and the settings it was made with (some can't change)
 static RestartFile* g_rst = nullptr; static Params g_rstParams;
-static const char* kLocked[] = { "nx", "ny", "nz", "L", "H", "dz_bot", "follow_domain", "seed", "trees", "tree_layout", "tree_cover", "tree_patch_size", "tree_height" };
+static const char* kLocked[] = { "nx", "ny", "nz", "L", "H", "dz_bot", "follow_domain", "seed", "trees", "tree_layout", "tree_cover", "tree_patch_size", "tree_height",
+                                 "ground", "city", "town_spacing" };
 static bool isLocked(const char* key) { for (auto k : kLocked) if (strcmp(k, key) == 0) return true; return false; }
 static void onSigint(int) { g_stop = 1; }
 
@@ -152,6 +153,9 @@ static void printSummary(const Params& p, const DeviceInfo& dev) {
     printf("  %s Trees: %s, %g m tall, break at about %g m/s%s\n", ui::dot(),
            p.tree_layout < 0.5 ? (std::to_string((int)lround(p.tree_cover * 100)) + "% of the ground in forest patches").c_str() : "forest everywhere",
            p.tree_height, p.tree_break, p.tree_drag > 0 ? ", slow the wind near the ground" : "");
+  if (p.city > 0.5)
+    printf("  %s Towns about every %g km, from hamlets to small cities; roofs go at about %g m/s, buildings at %g m/s\n", ui::dot(), p.town_spacing,
+           p.city_break, 1.7 * p.city_break);
   if (p.rstfrq > 0) printf("  %s Restart files every %g s and at the end\n", ui::dot(), p.rstfrq);
   else printf("  %s Restart file at the end (continue later with VL.exe --restart)\n", ui::dot());
   if (g_rst) printf("  %s %sContinuing%s from %s at t = %s (timax is the total run length)\n", ui::dot(), ui::strong(), ui::rst(), g_rst->path.c_str(), fmtTime(g_rst->ms.t).c_str());
@@ -462,7 +466,7 @@ static int run(const Params& p, const std::string& outDir, bool interactive) {
   if (!g_noNc && !nc.open(ncName, NX, NY, NZ, xs, ys, zs, g, v3)) { fprintf(stderr, "  %s Cannot create %s\n", ui::bang(), ncName.c_str()); return 1; }
   FILE* csv = fopen(csvName.c_str(), "w");
   if (!csv) { fprintf(stderr, "  %s Cannot create %s\n", ui::bang(), csvName.c_str()); return 1; }
-  fprintf(csv, "time_s,dt_s,step,max_wind_sfc_ms,max_wind_ms,max_zeta_sfc_s-1,max_zeta_s-1,min_pprime_hPa,max_w_ms,min_w_ms,mean_ke_m2s-2,center_x_km,center_y_km,trees_down,debris_flying\n");
+  fprintf(csv, "time_s,dt_s,step,max_wind_sfc_ms,max_wind_ms,max_zeta_sfc_s-1,max_zeta_s-1,min_pprime_hPa,max_w_ms,min_w_ms,mean_ke_m2s-2,center_x_km,center_y_km,trees_down,debris_flying,buildings_hit,buildings_destroyed\n");
   writeNamelist(nmlName, p);
   bool hasFog = false; for (int vi : vars) if (std::string(outVars()[vi].nc) == "fog") hasFog = true;
   if (!g_noNc) writeVisitFiles(base, ncName, p, hasFog);
@@ -477,7 +481,7 @@ static int run(const Params& p, const std::string& outDir, bool interactive) {
     if (!e.empty()) printf("  note: %s, so no movies are made.\n", e.c_str());
     else if (ff.empty()) printf("  note: ffmpeg was not found, so no movies are made. Install ffmpeg, or put ffmpeg.exe next to VL.exe.\n");
     else for (int k : kinds) {
-      if (k == 5 && !ter.on) { if (p.movies != "all") printf("  note: the damage movie needs trees = 'yes'; skipped.\n"); continue; }
+      if (k == 5 && !ter.on) { if (p.movies != "all") printf("  note: the damage movie needs trees = 'yes' or city = 'yes'; skipped.\n"); continue; }
       if (k >= 2 && k <= 4 && !needSfc) {   // the ground movies
         sfc.init(NX, NY, m.dx, m.umove, p.timax * 60); if (rf) restoreSwath(sfc, *rf);
         sfc.update(m.u, m.v, m.t); needSfc = true;
@@ -502,7 +506,9 @@ static int run(const Params& p, const std::string& outDir, bool interactive) {
       else if (mv.kind == 5) {
         if (vcx == vcx && vcy == vcy) { dcam.x += 0.2 * (vcx - dcam.x); dcam.y += 0.2 * (vcy - dcam.y); }
         unsigned char* q = fr.render(vortNow(), NX, NY, NZ, m.dx, m.dz, sx, sy, R3_GHOST, zm, zsign, GroundTex(), &ter.view, &dcam);
-        labelFrame(q, fr.W, fr.H, "Damage and debris", "trees down: " + withCommas((long)ter.treesDown()) + "    white: the vortex", m.t); px = q;
+        std::string lab = p.trees > 0.5 ? "trees down: " + withCommas((long)ter.treesDown()) : "";
+        if (p.city > 0.5) lab += (lab.empty() ? "" : "   ") + std::string("buildings hit: ") + withCommas((long)ter.buildingsHit()) + " (" + withCommas((long)ter.buildingsDestroyed()) + " destroyed)";
+        labelFrame(q, fr.W, fr.H, "Damage and debris", lab + "    white: the vortex", m.t); px = q;
       }
       else if (mv.kind == 1) {
         unsigned char* q = fr.render(vortNow(), NX, NY, NZ, m.dx, m.dz, sx, sy, R3_VORT, zm, zsign);
@@ -533,8 +539,8 @@ static int run(const Params& p, const std::string& outDir, bool interactive) {
     nc.endRecord();
   };
   auto csvRow = [&](const Diag& d) {
-    fprintf(csv, "%.4f,%.5f,%ld,%.5g,%.5g,%.5g,%.5g,%.5g,%.5g,%.5g,%.5g,%.5g,%.5g,%.0f,%.0f\n", d.t, d.dt, d.step, d.sfcmax, d.smax, d.zvsfc, d.zvmax,
-            d.pmin, d.wmax, d.wmin, d.ke, d.cx / 1000, d.cy / 1000, ter.treesDown(), ter.debrisFlying());
+    fprintf(csv, "%.4f,%.5f,%ld,%.5g,%.5g,%.5g,%.5g,%.5g,%.5g,%.5g,%.5g,%.5g,%.5g,%.0f,%.0f,%.0f,%.0f\n", d.t, d.dt, d.step, d.sfcmax, d.smax, d.zvsfc, d.zvmax,
+            d.pmin, d.wmax, d.wmin, d.ke, d.cx / 1000, d.cy / 1000, ter.treesDown(), ter.debrisFlying(), ter.buildingsHit(), ter.buildingsDestroyed());
     fflush(csv);
   };
 
@@ -607,7 +613,9 @@ static int run(const Params& p, const std::string& outDir, bool interactive) {
   printf("\n  %s%s%s%s at t = %s after %ld steps (%.1f s of computing, %.1f steps/s).\n", ui::bold(), g_stop || m.blown ? ui::value() : ui::strong(),
          g_stop ? "Stopped" : (m.blown ? "Ended" : "Finished"), ui::rst(), fmtTime(m.t).c_str(), m.nstep - step0, el, el > 0 ? (m.nstep - step0) / el : 0);
   if (!g_noNc) printf("  Wrote %d frames to %s\n", recs, ncName.c_str());
-  if (ter.on) printf("  %s trees knocked down\n", withCommas((long)ter.treesDown()).c_str());
+  if (p.trees > 0.5) printf("  %s trees knocked down\n", withCommas((long)ter.treesDown()).c_str());
+  if (p.city > 0.5) printf("  %s of %s buildings hit, %s destroyed\n", withCommas((long)ter.buildingsHit()).c_str(), withCommas(ter.nBuild).c_str(),
+                           withCommas((long)ter.buildingsDestroyed()).c_str());
   if (!lastRstName.empty()) printf("  Restart file: %s\n    continue it with:  VL.exe --restart \"%s\"   (menu: Continue a run)\n", lastRstName.c_str(), lastRstName.c_str());
   if (!movies.empty()) {
     printf("  Finishing the movies...\r"); fflush(stdout);

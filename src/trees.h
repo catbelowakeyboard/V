@@ -44,8 +44,20 @@ HD inline TreeGeom treeGeom(int gi, int gj, float cs, float th, uint32_t seed) {
   return g;
 }
 
+// The land (fields, roads, water, towns; see land.h): plain values and device pointers
+struct LandView {
+  int fields = 0, city = 0;
+  uint32_t seed = 1;
+  float TC = 2500;                          // town cell size (m)
+  int TI0 = 0, TJ0 = 0, TNW = 0, TNH = 0;   // town cells in the table
+  const int* tbase = nullptr;               // per town cell: first entry in bst, or -1
+  const unsigned char* bst = nullptr;       // building states per lot
+  float hmax = 0;                           // tallest building (m)
+};
+
 // What the renderer needs (plain values and device pointers)
 struct TerrainView {
+  LandView L;
   int grass = 0, trees = 0;
   int GI0 = 0, GJ0 = 0, TW = 0, TH = 0;     // tree grid: global index of local cell (0, 0), size
   float cs = 7, th = 18, hmax = 0;          // cell size, typical tree height, tallest possible tree
@@ -171,58 +183,4 @@ HD inline float traceTrees(const TerrainView& T, float ox, float oy, float oz, f
   const float lit = (0.62f * sky + 0.62f * sun) * ao * leaf * 1.15f;
   cr = r * lit; cg = g * lit; cb = b * lit;
   return best;
-}
-
-// The ground at (x, y) (ground-fixed), seen with a pixel footprint of pw meters:
-// grass (or the plain dark ground with its 250 m grid), forest floor, broken trees.
-HD inline void groundColor(const TerrainView& T, float x, float y, float pw, float& r, float& g, float& b) {
-  if (!T.grass) {
-    const float gx = x + 250000.f, gy = y + 250000.f;   // offset keeps fmodf positive
-    const float mx = fmodf(gx, 250.f), my = fmodf(gy, 250.f);
-    const float line = (mx < 4 || mx > 246 || my < 4 || my > 246) ? 1.f : 0.f;
-    r = 24 + 14 * line; g = 27 + 16 * line; b = 32 + 20 * line;
-  } else {
-    // grass: fields of slightly different green (~400 m), patchy (~40 m), fine texture (~4 m)
-    const float f1 = vnoise2(x / 420.f, y / 420.f, T.seed ^ 0x1234u), f2 = vnoise2(x / 37.f, y / 37.f, T.seed ^ 0x5678u);
-    const float f3 = pw < 6 ? vnoise2(x / 3.7f, y / 3.7f, T.seed ^ 0x9abcu) : 0.5f;
-    const float bright = 0.78f + 0.22f * f2 + 0.16f * (f3 - 0.5f);
-    const float dry = smooth01(0.55f, 0.9f, f1);   // some fields drier, more yellow
-    r = (62 + 34 * dry) * bright; g = (84 + 12 * dry) * bright; b = (44 + 8 * dry) * bright;
-  }
-  if (!T.trees) return;
-  const float cs = T.cs; const int gi = (int)floorf(x / cs), gj = (int)floorf(y / cs);
-  // forest floor and the shade of the trees around
-  int standing = 0, any = 0;
-  for (int bb = -1; bb <= 1; bb++) for (int aa = -1; aa <= 1; aa++) { const unsigned char s = treeState(T, gi + aa, gj + bb); any += s != 0; standing += s == 1; }
-  if (any) { const float f = 0.55f * any / 9.f; r += f * (36 - r); g += f * (42 - g); b += f * (28 - b); }
-  const float sh = 1 - 0.06f * standing; r *= sh; g *= sh; b *= sh;
-  // broken trees lying on the ground: a pale broken trunk and the crown in a tangle near its top
-  const int R = (int)ceilf(1.3f * T.th / cs) + 1;
-  for (int bb = -R; bb <= R; bb++) for (int aa = -R; aa <= R; aa++) {
-    if (treeState(T, gi + aa, gj + bb) != 2) continue;
-    const TreeGeom tg = treeGeom(gi + aa, gj + bb, cs, T.th, T.seed);
-    const float th = T.dir[(long)(gj + bb - T.GJ0) * T.TW + (gi + aa - T.GI0)];
-    const float ux = cosf(th), uy = sinf(th), L = 0.92f * tg.h;
-    const float rx = x - tg.x, ry = y - tg.y, al = rx * ux + ry * uy, ac = -rx * uy + ry * ux;   // along / across the trunk
-    if (al < -1.5f || al > L + tg.rc) continue;
-    // crown: an elongated, ragged blob around the upper part of the trunk
-    const float cc = (al - (tg.zc + 0.1f * tg.h)) / (tg.rz * 1.1f), cw = ac / (tg.rc * 0.9f);
-    const float rag = 0.75f + 0.5f * vnoise2(x * 0.9f, y * 0.9f, tg.conifer ? 77u : 91u);
-    const float cd = cc * cc + cw * cw;
-    if (cd < rag) {
-      const float a = 0.92f * smooth01(rag, rag * 0.6f, cd);
-      const float cr0 = tg.conifer ? 38.f : 58.f, cg0 = tg.conifer ? 44.f : 52.f, cb0 = tg.conifer ? 28.f : 30.f;   // a dark tangle of branches and leaves
-      const float v = 0.8f + 0.4f * hf(thash((uint32_t)(int)floorf(x * 1.5f), (uint32_t)(int)floorf(y * 1.5f), 5u));
-      r += a * (cr0 * v - r); g += a * (cg0 * v - g); b += a * (cb0 * v - b);
-    }
-    // trunk: pale wood where it snapped, anti-aliased to the pixel size
-    const float w = 0.022f * tg.h + 0.15f;
-    if (al >= 0 && al <= L) {
-      const float d = fabsf(ac), half = fmaxf(w, 0.5f * pw);
-      if (d < half) {
-        const float a = fminf(1.f, 2 * w / pw) * smooth01(half, half * 0.5f, d);
-        r += a * (150 - r); g += a * (136 - g); b += a * (112 - b);
-      }
-    }
-  }
 }

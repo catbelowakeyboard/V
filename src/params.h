@@ -39,6 +39,7 @@ struct Params {
   // terrain
   double ground = 0, trees = 1, tree_layout = 0, tree_cover = 0.5, tree_patch_size = 0.4, tree_height = 18;
   double tree_break = 20, tree_gusts = 1, tree_drag = 0.04, tree_debris = 40;
+  double city = 0, town_spacing = 2.5, city_break = 22, city_debris = 60;
   // output
   double tapfrq = 30, rstfrq = 0, movie = 1, movie_frq = 2, movie_zeta = 1;
   std::string movies = "all";   // which movies to make (movieList(); "all" = every one)
@@ -119,8 +120,9 @@ inline const std::vector<ParamDef>& paramDefs() {
     { "fog_time", "Ground fog", "Time for the fog to build up where it forms (smaller = thicker)", "", "s", P_REAL, &Params::fog_time, 1, 100000, {} },
     { "fog_top", "Ground fog", "Lifted fog evaporates above this height (0 = never)", "", "km", P_REAL, &Params::fog_top, 0, 50, {} },
 
-    { "ground", "Terrain", "Ground surface in the fog movie", "", "", P_CHOICE, &Params::ground, 0, 1,
-      { { "grass", "Grass fields under a stormy sky" }, { "grid", "Dark ground with a 250 m grid" } } },
+    { "ground", "Terrain", "Ground surface in the fog movie", "", "", P_CHOICE, &Params::ground, 0, 2,
+      { { "grass", "Countryside under a stormy sky: farm fields, roads, rivers and ponds" }, { "grid", "Dark ground with a 250 m grid" },
+        { "plain", "Plain grass under a stormy sky" } } },
     { "trees", "Terrain", "Trees: slow the wind near the ground, break in strong wind (debris, damage path)", "", "", P_CHOICE, &Params::trees, 0, 1,
       { { "no", "No trees" }, { "yes", "Trees" } } },
     { "tree_layout", "Terrain", "Where the trees are", "", "", P_CHOICE, &Params::tree_layout, 0, 1,
@@ -133,6 +135,11 @@ inline const std::vector<ParamDef>& paramDefs() {
       { { "off", "Steady wind only" }, { "on", "Gusts" } } },
     { "tree_drag", "Terrain", "Canopy drag on the wind, Cd x leaf area density (0 = none)", "", "1/m", P_REAL, &Params::tree_drag, 0, 1, {} },
     { "tree_debris", "Terrain", "Debris pieces thrown up by each broken tree (0 = none)", "", "", P_INT, &Params::tree_debris, 0, 200, {} },
+    { "city", "Terrain", "Towns: houses and buildings that slow the wind, lose their roofs or get destroyed (debris)", "", "", P_CHOICE, &Params::city, 0, 1,
+      { { "no", "No towns" }, { "yes", "Towns of all kinds, from hamlets to small cities" } } },
+    { "town_spacing", "Terrain", "Typical distance between towns", "", "km", P_REAL, &Params::town_spacing, 0.8, 50, {} },
+    { "city_break", "Terrain", "Wind at the roof that tears the roof off a typical house (destroyed at 1.7 x; bigger buildings are stronger)", "", "m/s", P_REAL, &Params::city_break, 1, 300, {} },
+    { "city_debris", "Terrain", "Debris pieces from each destroyed building (a torn-off roof throws a third)", "", "", P_INT, &Params::city_debris, 0, 400, {} },
 
     { "tapfrq", "Output", "Output interval (saved 3D frames)", "tapfrq", "s", P_REAL, &Params::tapfrq, 0.001, 1e7, {} },
     { "rstfrq", "Output", "Restart file interval (0 = only at the end of the run)", "rstfrq", "s", P_REAL, &Params::rstfrq, 0, 1e7, {} },
@@ -167,9 +174,9 @@ inline bool applyPreset(Params& p, const std::string& name) {
   } else if (name == "multivortex") {
     b.fcor = 0.03; b.fB = 0.8; b.frad = 0.7; b.kconst = 4; b.pert = 1; b.timax = 15; b.tapfrq = 20;
   } else if (name == "translate") {
-    b.forcing = 0; b.fcor = 0; b.vtype = 2; b.vmax = 40; b.rmax = 0.3; b.L = 4; b.usfc = 8; b.utop = 8; b.follow_domain = 1; b.cd = 0.02; b.z0 = 0.1; b.timax = 10; b.tapfrq = 15; b.tree_break = 38;
+    b.forcing = 0; b.fcor = 0; b.vtype = 2; b.vmax = 40; b.rmax = 0.3; b.L = 4; b.usfc = 8; b.utop = 8; b.follow_domain = 1; b.cd = 0.02; b.z0 = 0.1; b.timax = 10; b.tapfrq = 15; b.tree_break = 38; b.city_break = 40;
   } else if (name == "spindown") {
-    b.forcing = 0; b.fcor = 0; b.vtype = 2; b.vmax = 40; b.rmax = 0.3; b.L = 4; b.cd = 0.02; b.z0 = 0.1; b.timax = 10; b.tapfrq = 15; b.tree_break = 38;
+    b.forcing = 0; b.fcor = 0; b.vtype = 2; b.vmax = 40; b.rmax = 0.3; b.L = 4; b.cd = 0.02; b.z0 = 0.1; b.timax = 10; b.tapfrq = 15; b.tree_break = 38; b.city_break = 40;
   } else if (name == "thermal") {
     b.forcing = 0; b.fcor = 0.005; b.L = 8; b.H = 8; b.fog_top = 6; b.bub_dt = 4; b.bub_rh = 2; b.bub_rv = 1; b.bub_zc = 1.2; b.bbc = 0; b.sgs = 1;
     b.kconst = 5; b.irdamp = 1; b.zd = 6.5; b.dtmax = 5; b.timax = 20;
