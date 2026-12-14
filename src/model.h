@@ -106,6 +106,15 @@ inline void vortexCenter(const float* z, int nx, int ny, double dx, double& cx, 
   cx = (ci + 0.5) * dx; cy = (cj + 0.5) * dx;
 }
 
+// a fog patch (host side): grows, lives and fades at its own place; (x, y) is its position at time tref
+struct FogPatch { double x, y, r, t0, life, tref; };
+// what a restart file holds of the model (host copies)
+struct ModelState {
+  double t = 0, dt = 0, umove = 0, vmove = 0; long nstep = 0; uint32_t prng = 1;
+  std::vector<FogPatch> patches;
+  std::vector<float> u, v, w, b, tr, phi;
+};
+
 struct Diag { double t, dt; long step; double sfcmax, smax, zvsfc, zvmax, pmin, wmax, wmin, ke, cx, cy; };
 
 struct Model3D {
@@ -118,8 +127,9 @@ struct Model3D {
   real *u2 = 0, *v2 = 0, *w2 = 0, *b2 = 0, *tr2 = 0, *su = 0, *sv = 0, *sw = 0, *sb = 0, *st = 0;
   real *uc = 0, *vc = 0, *wc = 0, *K = 0, *phi = 0, *bf = 0, *cpz = 0;
   real *Ub = 0, *rdc = 0, *rdw = 0, *lamH = 0, *fogz = 0, *fogev = 0, *edge = 0, *fogxy = 0;
-  // fog patches (host side): each grows, lives and fades at its own place
-  struct Patch { double x, y, r, t0, life, tref; };   // (x, y): position at time tref; drifts with the ground
+  real *cda = 0, *caz = 0;   // canopy drag: Cd*a*cover per column (1/m), and the fraction of each level inside the canopy
+  bool canopy = false;       // set by the terrain when there is canopy drag
+  typedef FogPatch Patch;
   std::vector<Patch> patches; std::vector<real> edgeH, fogxyH; Mulberry32 prng{ 1 }; double fogUpdated = -1e30;
   cplx* ft = 0; float* lev = 0; float* fbuf = 0;
   FFT2Batch fft;
@@ -130,16 +140,19 @@ struct Model3D {
   // memory needed on the device (bytes): model arrays, output buffer, cuFFT work area
   static double deviceBytes(const Params& q) {
     const double c = q.nx * q.ny * q.nz, cw = q.nx * q.ny * (q.nz + 1);
-    return (24 * c + 5 * cw) * sizeof(real) + 9 * c * 4 + FFT2Batch::workBytes((int)q.nx, (int)q.ny, (int)q.nz);
+    const double cells = q.trees > 0.5 ? std::min(16e6, pow(4000 * q.L / 7.0, 2) * std::max(1.0, q.ny / q.nx)) : 0;   // tree cells (the domain and its scenery), 5 bytes each
+    return (24 * c + 5 * cw) * sizeof(real) + 9 * c * 4 + FFT2Batch::workBytes((int)q.nx, (int)q.ny, (int)q.nz) + cells * 5 + (1 << 18) * 33.0;
   }
 
-  void init(const Params& prm) {
+  // rs: continue from a restart (the state replaces the initial conditions)
+  void init(const Params& prm, const ModelState* rs = nullptr) {
     p = prm;
     NX = (int)p.nx; NY = (int)p.ny; NZ = (int)p.nz;
     Lx = p.L * 1000; dx = Lx / NX; Ly = NY * dx; H = p.H * 1000; dz = H / NZ;
     nh = (long)NX * NY; n = nh * NZ; nw = nh * (NZ + 1); nq = (long)NY * (NX / 2 + 1);
     static const int orders[4] = { 5, 3, 2, 1 }; ord = orders[(int)p.adv];
     umove = p.follow_domain > 0.5 ? 0.5 * (p.usfc + p.utop) : 0; vmove = 0;
+    if (rs) { umove = rs->umove; vmove = rs->vmove; }   // the grid keeps moving as it did
     u = dalloc<real>(n); v = dalloc<real>(n); w = dalloc<real>(nw); b = dalloc<real>(n); tr = dalloc<real>(n);
     u1 = dalloc<real>(n); v1 = dalloc<real>(n); w1 = dalloc<real>(nw); b1 = dalloc<real>(n); tr1 = dalloc<real>(n);
     u2 = dalloc<real>(n); v2 = dalloc<real>(n); w2 = dalloc<real>(nw); b2 = dalloc<real>(n); tr2 = dalloc<real>(n);
@@ -149,18 +162,38 @@ struct Model3D {
     fbuf = dalloc<float>(9 * n);
     Ub = dalloc<real>(NZ); rdc = dalloc<real>(NZ); rdw = dalloc<real>(NZ + 1); lamH = dalloc<real>(nq);
     fogz = dalloc<real>(NZ); fogev = dalloc<real>(NZ); edge = dalloc<real>(nh); fogxy = dalloc<real>(nh);
+    cda = dalloc<real>(nh); caz = dalloc<real>(NZ); canopy = false;
     fft.init(NX, NY, NZ);
     hostSetup();
-    project(u, v, w, 1);
-    { real* ph = phi; pfor(n, LAMBDA(long i) { ph[i] = 0; }); }
     t = 0; nstep = 0; dt = std::min(1.0, p.dtmax); blown = false;
     maxU = 0; maxW = 0; maxK = p.kconst;
+    if (rs) loadState(*rs);
+    else { project(u, v, w, 1); real* ph = phi; pfor(n, LAMBDA(long i) { ph[i] = 0; }); }
     maxima(u, v, w);
+  }
+
+  // ---- restart: copy the state to the host, or back ----
+  template <class T> static void fromDev(std::vector<float>& h, const T* d, long cnt) {
+    std::vector<T> tmp(cnt); to_host(tmp.data(), d, cnt); h.assign(tmp.begin(), tmp.end());
+  }
+  template <class T> static void toDev(T* d, const std::vector<float>& h) {
+    std::vector<T> tmp(h.begin(), h.end()); to_dev(d, tmp.data(), tmp.size());
+  }
+  void saveState(ModelState& s) const {
+    s.t = t; s.dt = dt; s.umove = umove; s.vmove = vmove; s.nstep = nstep; s.prng = prng.a; s.patches = patches;
+    fromDev(s.u, u, n); fromDev(s.v, v, n); fromDev(s.w, w, nw); fromDev(s.b, b, n); fromDev(s.tr, tr, n); fromDev(s.phi, phi, n);
+  }
+  void loadState(const ModelState& s) {
+    toDev(u, s.u); toDev(v, s.v); toDev(w, s.w); toDev(b, s.b); toDev(tr, s.tr); toDev(phi, s.phi);
+    t = s.t; nstep = s.nstep; dt = s.dt > 0 ? s.dt : dt;
+    // fog patches carry on where they were (unless their number changed: then new ones form)
+    if (p.fog_mode > 0.5 && s.patches.size() == patches.size()) { patches = s.patches; prng.a = s.prng; }
+    fogUpdated = -1e30; updateFogSources(t, false);
   }
 
   void release() {
     real** a[] = { &u, &v, &w, &b, &tr, &u1, &v1, &w1, &b1, &tr1, &u2, &v2, &w2, &b2, &tr2, &su, &sv, &sw, &sb, &st,
-                   &uc, &vc, &wc, &K, &phi, &bf, &cpz, &Ub, &rdc, &rdw, &lamH, &fogz, &fogev, &edge, &fogxy };
+                   &uc, &vc, &wc, &K, &phi, &bf, &cpz, &Ub, &rdc, &rdw, &lamH, &fogz, &fogev, &edge, &fogxy, &cda, &caz };
     for (auto q : a) dfree(*q);
     dfree(ft); dfree(lev); dfree(fbuf);
   }
@@ -357,6 +390,8 @@ struct Model3D {
     const real *KK = K, *BF = bf, *UB = Ub, *RDC = rdc, *RDW = rdw, *FZ = fogz, *FE = fogev, *EG = edge, *FXY = fogxy;
     const real itau = (real)(1 / p.fog_time), iedge = R(1.0 / 20), iburn = p.fog_mode > 0.5 ? (real)(1 / p.fog_patch_life) : R(0);
     real *SU = su, *SV = sv, *SW = sw, *SB = sb, *ST = st;
+    const real *CDA = canopy ? cda : nullptr, *CAZ = caz;
+    const real rlim = dt_ > 0 ? (real)(0.8 / dt_) : R(1e30);   // canopy drag can't more than stop the wind in a step
     // ---- u (west face), v (south face), scalars (center) ----
     pfor3(NX, NY, NZ, LAMBDA(int i, int j, int k, long idx) {
       const long rem = idx - k * nh_; (void)rem;
@@ -375,6 +410,10 @@ struct Model3D {
         if (k6 != 0) s += k6 * (h6f(U + pl, j, i, NX_, pX, pY) + hyperZ(U, idx, nh_, k, NZ_ - 1));
         if (semi && k == 0) { const real ug = uu + um, vg = vu + vm; s -= cd * std::sqrt(ug * ug + vg * vg) * ug * idz1; }   // drag on ground-relative wind
         s -= EG[rem] * (uu - Ubk) * iedge;   // open sides: relax to the background state
+        if (CDA && CAZ[k] > 0) {   // canopy drag on the ground-relative wind, -Cd a |U| U
+          const real ug = uu + um, vg = vu + vm, cdk = R(0.5) * (CDA[rem] + CDA[(long)j * NX_ + iw]) * CAZ[k];
+          real rt = cdk * std::sqrt(ug * ug + vg * vg); if (rt > rlim) rt = rlim; s -= rt * ug;
+        }
         SU[idx] = s;
       }
       DU[idx] = U0[idx] + c * (-adv + f * (vu - vb) + SU[idx]);
@@ -390,6 +429,10 @@ struct Model3D {
         if (k6 != 0) s += k6 * (h6f(V + pl, j, i, NX_, pX, pY) + hyperZ(V, idx, nh_, k, NZ_ - 1));
         if (semi && k == 0) { const real ug = uv + um, vg = vv + vm; s -= cd * std::sqrt(ug * ug + vg * vg) * vg * idz1; }
         s -= EG[rem] * (vv - vb) * iedge;
+        if (CDA && CAZ[k] > 0) {
+          const real ug = uv + um, vg = vv + vm, cdk = R(0.5) * (CDA[rem] + CDA[(long)(wrp(j - 1, pY)) * NX_ + i]) * CAZ[k];
+          real rt = cdk * std::sqrt(ug * ug + vg * vg); if (rt > rlim) rt = rlim; s -= rt * vg;
+        }
         SV[idx] = s;
       }
       DV[idx] = V0[idx] + c * (-adv - f * (uv - Ubk) + SV[idx]);

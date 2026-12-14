@@ -3,6 +3,7 @@
 // reader/writer and the NetCDF global attributes.
 // ============================================================================
 #pragma once
+#include <cstdarg>
 #include <string>
 #include <vector>
 #include <map>
@@ -35,8 +36,11 @@ struct Params {
   double edge = 0.12;
   double fog_mode = 1, fog_patches = 8, fog_patch_size = 0.2, fog_patch_life = 180;
   double fog_depth = 0.03, fog_time = 60, fog_top = 1.2;
+  // terrain
+  double ground = 0, trees = 1, tree_layout = 0, tree_cover = 0.5, tree_patch_size = 0.4, tree_height = 18;
+  double tree_break = 12, tree_drag = 0.04, tree_debris = 40;
   // output
-  double tapfrq = 30, movie = 1, movie_frq = 2, movie_zeta = 1;
+  double tapfrq = 30, rstfrq = 0, movie = 1, movie_frq = 2, movie_zeta = 1;
   std::string movies = "all";   // which movies to make (movieList(); "all" = every one)
   std::string output_vars = "fog zvort winterp wspd";   // "all" writes every field (more than twice the size)
 };
@@ -113,7 +117,21 @@ inline const std::vector<ParamDef>& paramDefs() {
     { "fog_time", "Ground fog", "Time for the fog to build up where it forms (smaller = thicker)", "", "s", P_REAL, &Params::fog_time, 1, 100000, {} },
     { "fog_top", "Ground fog", "Lifted fog evaporates above this height (0 = never)", "", "km", P_REAL, &Params::fog_top, 0, 50, {} },
 
+    { "ground", "Terrain", "Ground surface in the fog movie", "", "", P_CHOICE, &Params::ground, 0, 1,
+      { { "grass", "Grass fields under a stormy sky" }, { "grid", "Dark ground with a 250 m grid" } } },
+    { "trees", "Terrain", "Trees: slow the wind near the ground, break in strong wind (debris, damage path)", "", "", P_CHOICE, &Params::trees, 0, 1,
+      { { "no", "No trees" }, { "yes", "Trees" } } },
+    { "tree_layout", "Terrain", "Where the trees are", "", "", P_CHOICE, &Params::tree_layout, 0, 1,
+      { { "patches", "Forest patches with open fields between them" }, { "everywhere", "One forest over the whole ground" } } },
+    { "tree_cover", "Terrain", "Fraction of the ground covered by forest (patches)", "", "", P_REAL, &Params::tree_cover, 0.02, 1, {} },
+    { "tree_patch_size", "Terrain", "Typical size of a forest patch (patches)", "", "km", P_REAL, &Params::tree_patch_size, 0.05, 50, {} },
+    { "tree_height", "Terrain", "Typical tree height", "", "m", P_REAL, &Params::tree_height, 3, 60, {} },
+    { "tree_break", "Terrain", "Wind that breaks a typical tree (each tree +-25%)", "", "m/s", P_REAL, &Params::tree_break, 1, 200, {} },
+    { "tree_drag", "Terrain", "Canopy drag on the wind, Cd x leaf area density (0 = none)", "", "1/m", P_REAL, &Params::tree_drag, 0, 1, {} },
+    { "tree_debris", "Terrain", "Debris pieces thrown up by each broken tree (0 = none)", "", "", P_INT, &Params::tree_debris, 0, 200, {} },
+
     { "tapfrq", "Output", "Output interval (saved 3D frames)", "tapfrq", "s", P_REAL, &Params::tapfrq, 0.001, 1e7, {} },
+    { "rstfrq", "Output", "Restart file interval (0 = only at the end of the run)", "rstfrq", "s", P_REAL, &Params::rstfrq, 0, 1e7, {} },
     { "movie", "Output", "Make .mp4 movies as the run goes (needs ffmpeg); which ones: movies", "", "", P_CHOICE, &Params::movie, 0, 1,
       { { "off", "Off" }, { "on", "On" } } },
     { "movie_frq", "Output", "Movie frame interval (the movies play 60 frames per second)", "", "s", P_REAL, &Params::movie_frq, 0.01, 1e7, {} },
@@ -145,9 +163,9 @@ inline bool applyPreset(Params& p, const std::string& name) {
   } else if (name == "multivortex") {
     b.fcor = 0.03; b.fB = 0.8; b.frad = 0.7; b.kconst = 4; b.pert = 1; b.timax = 15; b.tapfrq = 20;
   } else if (name == "translate") {
-    b.forcing = 0; b.fcor = 0; b.vtype = 2; b.vmax = 40; b.rmax = 0.3; b.L = 4; b.usfc = 8; b.utop = 8; b.follow_domain = 1; b.cd = 0.02; b.timax = 10; b.tapfrq = 15;
+    b.forcing = 0; b.fcor = 0; b.vtype = 2; b.vmax = 40; b.rmax = 0.3; b.L = 4; b.usfc = 8; b.utop = 8; b.follow_domain = 1; b.cd = 0.02; b.timax = 10; b.tapfrq = 15; b.tree_break = 24;
   } else if (name == "spindown") {
-    b.forcing = 0; b.fcor = 0; b.vtype = 2; b.vmax = 40; b.rmax = 0.3; b.L = 4; b.cd = 0.02; b.timax = 10; b.tapfrq = 15;
+    b.forcing = 0; b.fcor = 0; b.vtype = 2; b.vmax = 40; b.rmax = 0.3; b.L = 4; b.cd = 0.02; b.timax = 10; b.tapfrq = 15; b.tree_break = 24;
   } else if (name == "thermal") {
     b.forcing = 0; b.fcor = 0.005; b.L = 8; b.H = 8; b.fog_top = 6; b.bub_dt = 4; b.bub_rh = 2; b.bub_rv = 1; b.bub_zc = 1.2; b.bbc = 0; b.sgs = 1;
     b.kconst = 5; b.irdamp = 1; b.zd = 6.5; b.dtmax = 5; b.timax = 20;
@@ -232,6 +250,7 @@ inline const std::vector<MovieInfo>& movieList() {
     { "sfcvort", "_sfcvort", "surface vorticity on the ground in 3D, the vortex above it" },
     { "sfcwind", "_sfcwind", "surface wind speed on the ground in 3D, the vortex above it" },
     { "swath", "_swath", "the max wind swath on the ground in 3D, the vortex above it" },
+    { "damage", "_damage", "trees, the damage path and flying debris up close (no fog), the vortex as a faint column" },
   };
   return v;
 }
@@ -253,9 +272,12 @@ inline std::vector<int> parseMovies(const std::string& s, std::string& err) {
 
 // --------------------------------------------------------------- namelist ----
 // Fortran-style:   &vortexlab  key = value,  ...  /     ('!' starts a comment)
+inline bool parseNamelist(const std::string& txt, Params& p, std::string& err, std::vector<std::string>& warnings);
 inline bool readNamelist(const std::string& file, Params& p, std::string& err, std::vector<std::string>& warnings) {
   std::ifstream f(file); if (!f) { err = "cannot open " + file; return false; }
-  std::stringstream ss; ss << f.rdbuf(); const std::string txt = ss.str();
+  std::stringstream ss; ss << f.rdbuf(); return parseNamelist(ss.str(), p, err, warnings);
+}
+inline bool parseNamelist(const std::string& txt, Params& p, std::string& err, std::vector<std::string>& warnings) {
   // split into key = value items on commas / newlines outside quotes, dropping comments
   std::vector<std::pair<std::string, std::string>> items; std::vector<int> lines;
   std::string cur; bool inq = false; char q = 0; int line = 1, itemLine = 1;
@@ -299,11 +321,13 @@ inline bool readNamelist(const std::string& file, Params& p, std::string& err, s
     if (k == "preset") continue;
     if (k == "output_vars") {
       std::string v = items[i].second; v.erase(std::remove(v.begin(), v.end(), '\''), v.end()); v.erase(std::remove(v.begin(), v.end(), '"'), v.end());
+      v.erase(0, v.find_first_not_of(" \t")); v.erase(v.find_last_not_of(" \t") + 1);
       std::string e; parseOutVars(v, e); if (!e.empty()) { err = "line " + std::to_string(lines[i]) + ": " + e; return false; }
       p.output_vars = v; continue;
     }
     if (k == "movies") {
       std::string v = items[i].second; v.erase(std::remove(v.begin(), v.end(), '\''), v.end()); v.erase(std::remove(v.begin(), v.end(), '"'), v.end());
+      v.erase(0, v.find_first_not_of(" \t")); v.erase(v.find_last_not_of(" \t") + 1);
       std::string e; parseMovies(v, e); if (!e.empty()) { err = "line " + std::to_string(lines[i]) + ": " + e; return false; }
       p.movies = v; continue;
     }
@@ -315,27 +339,36 @@ inline bool readNamelist(const std::string& file, Params& p, std::string& err, s
   return true;
 }
 
-inline bool writeNamelist(const std::string& file, const Params& p) {
-  FILE* f = fopen(file.c_str(), "w"); if (!f) return false;
-  fprintf(f, "! VortexLab 3D settings (Fortran namelist style, like CM1's namelist.input).\n");
-  fprintf(f, "! Run with:   VL.exe --namelist        (or --advanced)\n");
-  fprintf(f, "! '!' starts a comment. 'preset' is applied first; every value below overrides it.\n");
-  fprintf(f, "! Presets: tornado, multivortex, translate, spindown, thermal, custom\n\n");
-  fprintf(f, " &vortexlab\n");
-  fprintf(f, "  %-12s = '%s',\n", "preset", p.preset.c_str());
+// printf onto the end of a string
+inline void appendf(std::string& s, const char* fmt, ...) {
+  char b[2048]; va_list a; va_start(a, fmt); vsnprintf(b, sizeof b, fmt, a); va_end(a); s += b;
+}
+inline std::string namelistString(const Params& p) {
+  std::string out;
+  appendf(out, "! VortexLab 3D settings (Fortran namelist style, like CM1's namelist.input).\n");
+  appendf(out, "! Run with:   VL.exe --namelist        (or --advanced)\n");
+  appendf(out, "! '!' starts a comment. 'preset' is applied first; every value below overrides it.\n");
+  appendf(out, "! Presets: tornado, multivortex, translate, spindown, thermal, custom\n\n");
+  appendf(out, " &vortexlab\n");
+  appendf(out, "  %-12s = '%s',\n", "preset", p.preset.c_str());
   const char* group = "";
   for (auto& d : paramDefs()) {
-    if (strcmp(group, d.group) != 0) { group = d.group; fprintf(f, "\n ! ---- %s ----\n", group); }
+    if (strcmp(group, d.group) != 0) { group = d.group; appendf(out, "\n ! ---- %s ----\n", group); }
     std::string v = fmtVal(d, p); if (d.type == P_CHOICE) v = "'" + v + "'";
     std::string c = d.label; if (*d.unit) c += std::string(" [") + d.unit + "]";
     if (d.type == P_CHOICE) { c += ":"; for (auto& o : d.opts) c += " " + o.first; }
     if (*d.cm1) c += std::string("  (CM1: ") + d.cm1 + ")";
-    fprintf(f, "  %-12s = %-14s ! %s\n", d.key, (v + ",").c_str(), c.c_str());
+    appendf(out, "  %-12s = %-14s ! %s\n", d.key, (v + ",").c_str(), c.c_str());
   }
-  fprintf(f, "  %-12s = %-14s ! which 3D fields to write: all, or a list of fog zvort winterp wspd uinterp vinterp prspert thpert kmh\n",
+  appendf(out, "  %-12s = %-14s ! which 3D fields to write: all, or a list of fog zvort winterp wspd uinterp vinterp prspert thpert kmh\n",
           "output_vars", ("'" + p.output_vars + "',").c_str());
-  fprintf(f, "  %-12s = %-14s ! which movies to make: all, or a list of fog vort sfcvort sfcwind swath\n",
+  appendf(out, "  %-12s = %-14s ! which movies to make: all, or a list of fog vort sfcvort sfcwind swath damage\n",
           "movies", ("'" + p.movies + "',").c_str());
-  fprintf(f, " /\n");
-  fclose(f); return true;
+  appendf(out, " /\n");
+  return out;
+}
+inline bool writeNamelist(const std::string& file, const Params& p) {
+  FILE* f = fopen(file.c_str(), "w"); if (!f) return false;
+  const std::string s = namelistString(p); const bool ok = fwrite(s.data(), 1, s.size(), f) == s.size();
+  return fclose(f) == 0 && ok;
 }

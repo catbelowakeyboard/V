@@ -36,6 +36,7 @@ both builds give the same results to within single-precision rounding.
 | `VL.exe --advanced` | Same as `--namelist` |
 | `VL.exe --namelist myrun.input` | Runs from another namelist file |
 | `--out DIR`, `--device N` | Folder for the run folders (default `output`); which GPU to use |
+| `VL.exe --restart run_restart_020m00s.vlr --namelist` | Continues a run from its restart file, with the settings in `namelist.input` (set `timax` past the restart time). From the menu: **Continue a run from a restart file** |
 | `--no-nc` | Skip the NetCDF (`.nc`) file; the time series, settings and movies are still written. Works with the menu too (`VL.exe --no-nc`) |
 
 If the namelist file doesn't exist, `VL.exe` writes a commented template you can edit.
@@ -62,6 +63,42 @@ prints plain text instead. After a run it goes back to the menu with the same se
 - `fog_mode = 'layer'`: a constant thin fog layer everywhere.
 - `fog_depth` sets how thick the fog is (at least the lowest grid level), `fog_time` how fast
   it builds up, and `fog_top` the height above which lifted fog evaporates (0 = never).
+
+## Terrain
+
+- `ground = 'grass'` (default): grass fields under a stormy sky in the fog and damage movies.
+  `'grid'` gives the old dark ground with a 250 m grid.
+- `trees = 'yes'` (default): a forest of conifers and broadleaf trees, one tree every ~7 m.
+  - `tree_layout = 'patches'` (default): forest patches with open fields between them;
+    `tree_cover` is the fraction of the ground in forest, `tree_patch_size` how big the
+    patches are. `'everywhere'`: one forest over the whole ground.
+  - `tree_height`: typical height (each tree 0.7 to 1.3 times it).
+  - **Canopy drag** (`tree_drag`, Cd x leaf area density): the trees slow the wind in the
+    lowest levels, so the vortex feels a rougher ground. Broken trees drag less.
+  - **Trees knocked down**: a tree breaks when the surface wind passes `tree_break` (each tree
+    +-25%). It falls in the direction the wind blew, so the damage path shows the pattern of
+    the wind: the curved, converging treefall of a real tornado track.
+  - **Debris**: each broken tree throws up `tree_debris` pieces, leaves and branches, that the
+    3D wind carries with some inertia (they lag the wind and fall at their own speed). They land,
+    get picked up again by strong wind, or leave through the open sides.
+  - Trees under the domain can break; the forest around it is scenery to the horizon.
+  - The model's winds are smooth averages over a grid cell, weaker than real gusts, so
+    `tree_break` is lower than real trees need (12 m/s by default; 24 m/s in `translate` and
+    `spindown`, whose vortex is stronger).
+
+## Restart files
+
+Every run writes a restart file at the end, also when stopped with Ctrl+C:
+`..._restart_020m00s.vlr` (the time is in the name). With `rstfrq` set it also writes one
+every `rstfrq` seconds. A restart file holds everything about the run at that moment: the
+winds and fog, the fog patches, the trees and debris, and the swath.
+
+To continue a run, use **Continue a run from a restart file** in the menu (you can drag the
+file into the window), set `timax` (the total run length, so past the restart time) and
+change any other setting, or run `VL.exe --restart FILE.vlr --namelist [file]`. The grid,
+`follow_domain`, `seed` and the tree layout can't change. The continued run gets its own
+folder, and its time carries on from the restart time. Continuing gives the same result as
+running straight through.
 
 ## Open sides
 
@@ -94,7 +131,9 @@ Each run gets its own folder inside `output` (or the `--out` folder), named
 - `..._open_in_visit.bat` (Windows): double-click it to open the run in VisIt with that script.
 - `..._timeseries.csv`: max wind, max vorticity, min pressure, etc. over time.
 - `..._namelist.input`: the exact settings, to run it again with `VL.exe --namelist`.
-- `vortexlab_<preset>_<date>.mp4`, `..._vort.mp4`, `..._sfcvort.mp4`, `..._sfcwind.mp4`, `..._swath.mp4`: movies
+- `..._restart_<m>m<ss>s.vlr`: restart files, to continue the run (see above).
+- The time series also counts the trees knocked down and the debris in the air.
+- `vortexlab_<preset>_<date>.mp4`, `..._vort.mp4`, `..._sfcvort.mp4`, `..._sfcwind.mp4`, `..._swath.mp4`, `..._damage.mp4`: movies
   rendered as the run goes (see below).
 
 ### Movies
@@ -110,8 +149,10 @@ run (default 2 s) and saves high-quality `.mp4` files that play 60 frames per se
 | `sfcvort` | `_sfcvort.mp4` | Surface vorticity painted on the ground in 3D, the vortex above it in white |
 | `sfcwind` | `_sfcwind.mp4` | Surface wind speed on the ground in 3D, the vortex above it |
 | `swath` | `_swath.mp4` | The max wind swath on the ground in 3D (the whole track with `follow_domain`), the vortex above it |
+| `damage` | `_damage.mp4` | Up close, no fog: the trees, the damage path and flying debris; the camera follows the vortex (a faint white column). Needs `trees = 'yes'` |
 
-The movies are 1920x1080 on the GPU and 640x360 on the CPU build, all in the same 3D view.
+The movies are 1920x1080 on the GPU and 640x360 on the CPU build, all in the same 3D view
+(the damage movie from closer). The fog movie shows the grass, the trees and the debris too.
 "Surface" is the lowest model level. Winds use the storm-scale wind color table of the
 Idealized viewer (0-100 kt). `movie_zeta` sets the vorticity that gets the full red or blue
 (default 1 /s); the 3D views show vorticity above 15% of it. With `follow_domain` on, the swath

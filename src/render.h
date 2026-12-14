@@ -9,6 +9,7 @@
 #pragma once
 #include "backend.h"
 #include "colors.h"
+#include "trees.h"
 #include <algorithm>
 #include <vector>
 
@@ -21,32 +22,38 @@ struct GroundTex {
 
 enum { R3_FOG = 0, R3_VORT = 1, R3_GHOST = 2 };
 
+// optional camera: look at (x, y, z) in the grid's frame (m), from zoom x the default distance
+struct Camera { double x = 0, y = 0, z = 0, zoom = 1; };
+
 struct FogRenderer {
-#if VL_GPU
+#if VL_GPU || defined(VL_HIRES)
   static constexpr int W = 1920, H = 1080;
 #else
   static constexpr int W = 640, H = 360;   // smaller frames keep CPU runs quick
 #endif
   unsigned char* img = nullptr;            // W*H*3 RGB on the device
+  float* depth = nullptr;                  // per pixel: how far the view reaches (opaque surface or thick fog), for the debris
   std::vector<unsigned char> host;
 
-  void init() { img = dalloc<unsigned char>((size_t)W * H * 3); host.resize((size_t)W * H * 3); }
-  void release() { dfree(img); }
+  void init() { img = dalloc<unsigned char>((size_t)W * H * 3); depth = dalloc<float>((size_t)W * H); host.resize((size_t)W * H * 3); }
+  void release() { dfree(img); dfree(depth); }
 
   // fog: NZ levels of NY*NX cell-centered values (0..1), or with vort the vertical vorticity (1/s), full
   // color at |zeta| = zmax, cyclonic where zeta * zsign > 0. (sx, sy): how far the domain has moved over
   // the ground, so the ground grid scrolls when it follows the storm. Returns W*H*3 RGB bytes, top row first.
   unsigned char* render(const real* fog, int NX, int NY, int NZ, double dx, double dz, double sx = 0, double sy = 0,
-                              int mode = R3_FOG, float zmax = 1, float zsign = 1, const GroundTex& gt = GroundTex()) {
+                              int mode = R3_FOG, float zmax = 1, float zsign = 1, const GroundTex& gt = GroundTex(),
+                              const TerrainView* tv = nullptr, const Camera* cam = nullptr) {
     const bool vort = mode != R3_FOG;
     const double Lx = NX * dx, Ly = NY * dx, Hz = NZ * dz;
     // camera: same direction and focus as the VisIt script, framed to fit the domain
     double vn[3] = { -0.55, -0.75, 0.36 };
     const double vl = sqrt(vn[0] * vn[0] + vn[1] * vn[1] + vn[2] * vn[2]); for (double& c : vn) c /= vl;
     // the fog stays low, so the camera aims low and close; vorticity fills the whole depth: aim at mid-height, farther back
-    const double foc[3] = { Lx / 2, Ly / 2, vort ? 0.45 * Hz : std::min(Hz, 2000.0) * 0.3 };
+    double foc[3] = { Lx / 2, Ly / 2, vort ? 0.45 * Hz : std::min(Hz, 2000.0) * 0.3 };
+    if (cam) { foc[0] = cam->x; foc[1] = cam->y; foc[2] = cam->z; }
     const double th = tan(0.5 * 30 * VL_PI / 180);   // 30 degree vertical field of view
-    const double dist = 0.5 * sqrt(Lx * Lx + Ly * Ly + Hz * Hz) / th * (vort ? 0.95 : 0.62);
+    const double dist = 0.5 * sqrt(Lx * Lx + Ly * Ly + Hz * Hz) / th * (cam ? cam->zoom : (vort ? 0.95 : 0.62));
     const double fw[3] = { -vn[0], -vn[1], -vn[2] };
     double rt[3] = { fw[1], -fw[0], 0 };   // fw x (0,0,1)
     const double rl = sqrt(rt[0] * rt[0] + rt[1] * rt[1]); rt[0] /= rl; rt[1] /= rl;
@@ -54,24 +61,42 @@ struct FogRenderer {
 
     const float ox = (float)(foc[0] + vn[0] * dist), oy = (float)(foc[1] + vn[1] * dist), oz = (float)(foc[2] + vn[2] * dist);
     const float fx = (float)fw[0], fy = (float)fw[1], fz = (float)fw[2];
-    const float rx = (float)rt[0], ry = (float)rt[1], ux = (float)up[0], uy = (float)up[1], uz = (float)up[2];
+    const float rx_ = (float)rt[0], ry_ = (float)rt[1], ux = (float)up[0], uy = (float)up[1], uz = (float)up[2];
     const float lx = (float)Lx, ly = (float)Ly, lz = (float)Hz, idx = (float)(1 / dx), idz = (float)(1 / dz);
     const float ds = (float)(0.5 * std::min(dx, dz)), thf = (float)th, asp = (float)W / H;
     const float far_ = (float)(4 * dist), gsx = (float)fmod(sx, 250.0), gsy = (float)fmod(sy, 250.0);
     const int W_ = W, H_ = H; const long nh = (long)NX * NY; const bool vo = vort, ghost = mode == R3_GHOST; const float izm = 1 / zmax;
     const float* GF = gt.f; const int gw = gt.w, gny = gt.ny, gcm = gt.cmap; const float gsh = (float)gt.shift, gzm = gt.zmax, gzs = gt.zsign, gidx = (float)(1 / dx);
-    unsigned char* out = img;
+    unsigned char* out = img; float* DEP = depth;
+    const bool ter = tv != nullptr; const TerrainView TV = tv ? *tv : TerrainView();
+    const float fsx = (float)sx, fsy = (float)sy, pang = 2 * thf / H_;   // pixel angle (rad)
 
     pfor((long)W * H, LAMBDA(long q) {
       const int px = (int)(q % W_), py = (int)(q / W_);
       const float u = (2 * (px + 0.5f) / W_ - 1) * thf * asp, v = (1 - 2 * (py + 0.5f) / H_) * thf;
-      float dxr = fx + u * rx + v * ux, dyr = fy + u * ry + v * uy, dzr = fz + v * uz;
+      float dxr = fx + u * rx_ + v * ux, dyr = fy + u * ry_ + v * uy, dzr = fz + v * uz;
       const float il = 1 / sqrtf(dxr * dxr + dyr * dyr + dzr * dzr); dxr *= il; dyr *= il; dzr *= il;
 
       // background: sky gradient, or the ground plane (z = 0) with a faint 250 m grid
       const float g = (py + 0.5f) / H_;
       float br = 32 + (8 - 32) * g, bg = 38 + (9 - 38) * g, bb = 52 + (12 - 52) * g;
-      if (dzr < 0) {
+      float tOpaque = 1e30f;
+      if (ter && TV.grass) { const float s = fminf(g / 0.62f, 1.f); br = 56 + 68 * s; bg = 62 + 66 * s; bb = 72 + 62 * s; }   // stormy sky
+      if (ter) {   // the fog movie: grass or plain ground, trees, broken trees
+        const float hr = TV.grass ? 118.f : br, hg = TV.grass ? 122.f : bg, hb = TV.grass ? 128.f : bb;   // haze
+        const float tgr = dzr < 0 ? -oz / dzr : 1e30f;
+        float cr_, cg_, cb_;
+        const float tt = traceTrees(TV, ox + fsx, oy + fsy, oz, dxr, dyr, dzr, tgr, cr_, cg_, cb_);
+        if (tt < tgr) tOpaque = tt;
+        else if (dzr < 0) {
+          tOpaque = tgr;
+          groundColor(TV, ox + tgr * dxr + fsx, oy + tgr * dyr + fsy, tgr * pang / sqrtf(-dzr), cr_, cg_, cb_);
+        }
+        if (tOpaque < 1e29f) {
+          const float fade = expf(-tOpaque / 10000.f);   // stormy haze
+          br = hr + fade * (cr_ - hr); bg = hg + fade * (cg_ - hg); bb = hb + fade * (cb_ - hb);
+        }
+      } else if (dzr < 0) {
         const float tg = -oz / dzr;
         const float gx = ox + tg * dxr + gsx + 250000.f, gy = oy + tg * dyr + gsy + 250000.f;   // offset keeps fmodf positive
         const float mx = fmodf(fabsf(gx), 250.f), my = fmodf(fabsf(gy), 250.f);
@@ -103,7 +128,8 @@ struct FogRenderer {
         float ta = (0 - o3[a]) / d3[a], tb = (hi3[a] - o3[a]) / d3[a]; if (ta > tb) { const float s = ta; ta = tb; tb = s; }
         t0 = fmaxf(t0, ta); t1 = fminf(t1, tb);
       }
-      float T = 1, cr = 0, cg = 0, cb = 0;
+      float T = 1, cr = 0, cg = 0, cb = 0, tHalf = 1e30f;
+      t1 = fminf(t1, tOpaque);
       if (t1 > t0) {
         uint32_t h = (uint32_t)px * 1973u + (uint32_t)py * 9277u + 26699u;   // per-pixel offset hides banding
         h = (h ^ (h >> 13)) * 0x5bd1e995u; h ^= h >> 15;
@@ -126,7 +152,7 @@ struct FogRenderer {
             if (s < 0.15f) continue;
             const float dens = fminf((s - 0.15f) / 0.6f, 1.f);
             if (ghost) {   // a faint white column, so the ground stays readable
-              const float alpha = 1 - expf(-dens * ds / 220.f);
+              const float alpha = 1 - expf(-dens * ds / (ter ? 360.f : 220.f));
               cr += T * alpha * 235; cg += T * alpha * 238; cb += T * alpha * 245; T *= 1 - alpha;
               continue;
             }
@@ -150,13 +176,40 @@ struct FogRenderer {
           const float lit = 0.8f + 0.2f * fminf(z / 600.f, 1.f);
           cr += T * alpha * r_ * lit; cg += T * alpha * g_ * lit; cb += T * alpha * b_ * lit;
           T *= 1 - alpha;
+          if (T < 0.45f && tHalf > 1e29f) tHalf = t;
         }
       }
       const long o = q * 3;
       out[o] = (unsigned char)fminf(cr + T * br, 255.f);
       out[o + 1] = (unsigned char)fminf(cg + T * bg, 255.f);
       out[o + 2] = (unsigned char)fminf(cb + T * bb, 255.f);
+      DEP[q] = fminf(tOpaque, tHalf);
     });
+    // debris: dark specks (a disc when close), hidden behind trees, the ground and thick fog
+    if (ter && TV.np > 0) {
+      const float* PX = TV.px; const float* PY = TV.py; const float* PZ = TV.pz; const float* PS = TV.psz;
+      const unsigned char* PST = TV.pst; const unsigned char* PK = TV.pk;
+      pfor(TV.np, LAMBDA(long s) {
+        const unsigned char stt = PST[s]; if (!stt) return;
+        const float rx = PX[s] - fsx - ox, ry = PY[s] - fsy - oy, rz = PZ[s] + (stt == 2 ? 0.3f : 0.f) - oz;
+        const float dep = rx * fx + ry * fy + rz * fz; if (dep < 1) return;
+        const float su = (rx * rx_ + ry * ry_) / (dep * thf * asp), sv = (rx * ux + ry * uy + rz * uz) / (dep * thf);
+        const float pxf = (su + 1) * 0.5f * W_, pyf = (1 - sv) * 0.5f * H_;
+        if (pxf < 0 || pyf < 0 || pxf >= W_ || pyf >= H_) return;
+        const float dist = sqrtf(rx * rx + ry * ry + rz * rz), pw = dist * pang, rad = 0.5f * PS[s] / pw;
+        const float a = fminf(1.f, fmaxf(2 * rad, stt == 2 ? 0.12f : 0.22f)) * (stt == 2 ? 0.7f : 0.9f);
+        const float cR = PK[s] ? 52.f : 66.f, cG = PK[s] ? 43.f : 64.f, cB = PK[s] ? 35.f : 40.f;   // branches, leaves
+        const int ri = rad > 0.7f ? (int)fminf(rad, 3.f) : 0, ci = (int)pxf, cj = (int)pyf;
+        for (int b = -ri; b <= ri; b++) for (int a2 = -ri; a2 <= ri; a2++) {
+          if (a2 * a2 + b * b > ri * ri) continue;
+          const int X = ci + a2, Y = cj + b; if (X < 0 || Y < 0 || X >= W_ || Y >= H_) continue;
+          const long qq = (long)Y * W_ + X;
+          if (dist > DEP[qq] * 1.002f + 1.5f) continue;
+          unsigned char* o = out + qq * 3;
+          o[0] = (unsigned char)(o[0] + a * (cR - o[0])); o[1] = (unsigned char)(o[1] + a * (cG - o[1])); o[2] = (unsigned char)(o[2] + a * (cB - o[2]));
+        }
+      });
+    }
     to_host(host.data(), img, host.size());
     return host.data();
   }

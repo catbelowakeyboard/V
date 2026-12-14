@@ -176,3 +176,18 @@ inline void dsync() {
   CUDA_CHECK(cudaDeviceSynchronize());
 #endif
 }
+
+// ------------------------------------------------------------- atomics ----
+// atomic add on an unsigned counter inside a pfor body; returns the old value
+#if defined(_MSC_VER) && !defined(__CUDA_ARCH__)
+#include <intrin.h>
+#endif
+HD inline unsigned atomic_add_u(unsigned* p, unsigned v) {
+#ifdef __CUDA_ARCH__
+  return atomicAdd(p, v);
+#elif defined(_MSC_VER)
+  return (unsigned)_InterlockedExchangeAdd((volatile long*)p, (long)v);
+#else
+  return __atomic_fetch_add(p, v, __ATOMIC_RELAXED);
+#endif
+}

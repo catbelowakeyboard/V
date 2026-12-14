@@ -4,6 +4,7 @@
 //   VL.exe                      interactive menu: pick a preset, change settings, run
 //   VL.exe --namelist [file]    run from a namelist file (default namelist.input)
 //   VL.exe --advanced [file]    same as --namelist
+//   VL.exe --restart file.vlr   continue a run (with --namelist: changed settings)
 //   VL.exe --help
 //
 // Output: a 3D NetCDF file (time, z, y, x) for VisIt / ParaView / Python, a CSV
@@ -18,6 +19,8 @@
 #include "ncwriter.h"
 #include "render.h"
 #include "surface.h"
+#include "terrain.h"
+#include "restart.h"
 #include "ui.h"
 #include <csignal>
 #include <chrono>
@@ -26,9 +29,13 @@
 #include <iostream>
 #include <string>
 
-static const char* VL_VERSION = "2.1";
+static const char* VL_VERSION = "3.0";
 static volatile sig_atomic_t g_stop = 0;
 static bool g_noNc = false;   // --no-nc: skip the NetCDF file (and the VisIt files that open it)
+// continuing a run: the restart file, and the settings it was made with (some can't change)
+static RestartFile* g_rst = nullptr; static Params g_rstParams;
+static const char* kLocked[] = { "nx", "ny", "nz", "L", "H", "follow_domain", "seed", "trees", "tree_layout", "tree_cover", "tree_patch_size", "tree_height" };
+static bool isLocked(const char* key) { for (auto k : kLocked) if (strcmp(k, key) == 0) return true; return false; }
 static void onSigint(int) { g_stop = 1; }
 
 // ----------------------------------------------------------------- helpers ----
@@ -140,6 +147,13 @@ static void printSummary(const Params& p, const DeviceInfo& dev) {
   if (p.forcing > 0.5)
     printf("  %s Updraft forcing from %.2f to %.2f km high (%.2f m/s2 at its middle, %.2f km radius)\n", ui::dot(),
            std::max(0.0, p.fzc - p.fdep / 2), p.fzc + p.fdep / 2, p.fB, p.frad);
+  if (p.trees > 0.5)
+    printf("  %s Trees: %s, %g m tall, break at about %g m/s%s\n", ui::dot(),
+           p.tree_layout < 0.5 ? (std::to_string((int)lround(p.tree_cover * 100)) + "% of the ground in forest patches").c_str() : "forest everywhere",
+           p.tree_height, p.tree_break, p.tree_drag > 0 ? ", slow the wind near the ground" : "");
+  if (p.rstfrq > 0) printf("  %s Restart files every %g s and at the end\n", ui::dot(), p.rstfrq);
+  else printf("  %s Restart file at the end (continue later with VL.exe --restart)\n", ui::dot());
+  if (g_rst) printf("  %s %sContinuing%s from %s at t = %s (timax is the total run length)\n", ui::dot(), ui::strong(), ui::rst(), g_rst->path.c_str(), fmtTime(g_rst->ms.t).c_str());
   if (p.follow_domain > 0.5)
     printf("  %s Domain follows the storm at %g m/s in x (the mean of usfc and utop)\n", ui::dot(), 0.5 * (p.usfc + p.utop));
   if (p.movie > 0.5) {
@@ -178,6 +192,10 @@ static bool editSetting(Params& p, int num) {
   }
   if (num < 1 || num > (int)defs.size()) { printf("    %s No setting number %d\n", ui::bang(), num); return false; }
   const ParamDef& d = defs[num - 1];
+  if (g_rst && isLocked(d.key)) {
+    printf("    %s %s can't change when continuing a run (the grid, the trees and the seed stay as they were)\n", ui::bang(), d.key);
+    return false;
+  }
   std::string v;
   if (d.type == P_CHOICE) {
     for (size_t k = 0; k < d.opts.size(); k++) printf("      %zu  %-8s %s\n", k + 1, d.opts[k].first.c_str(), d.opts[k].second.c_str());
@@ -197,6 +215,35 @@ static bool editSetting(Params& p, int num) {
   p.preset = "custom"; return true;
 }
 
+// continuing a run: timax has to reach past the restart time
+static bool timaxOk(const Params& p) {
+  if (!g_rst || p.timax * 60 > g_rst->ms.t + 1e-6) return true;
+  printf("  %s timax (%g min) must be longer than the time the run continues from (%s). Set a larger timax.\n", ui::bang(), p.timax, fmtTime(g_rst->ms.t).c_str());
+  return false;
+}
+// Load a restart file for continuing: its settings become the current ones
+static bool loadRestart(const std::string& path, Params& p) {
+  static RestartFile rf; std::string err;
+  printf("  Reading %s...\n", path.c_str());
+  if (!readRestart(path, rf, err)) { printf("  %s %s\n", ui::bang(), err.c_str()); return false; }
+  Params q; std::vector<std::string> warn;
+  if (!parseNamelist(rf.nml, q, err, warn)) { printf("  %s %s: settings: %s\n", ui::bang(), path.c_str(), err.c_str()); return false; }
+  if ((int)q.nx != rf.NX || (int)q.ny != rf.NY || (int)q.nz != rf.NZ) { printf("  %s %s: damaged (grid size)\n", ui::bang(), path.c_str()); return false; }
+  g_rst = &rf; g_rstParams = q; p = q;
+  return true;
+}
+// With --restart and --namelist: the settings that can't change must match the restart file
+static bool lockedMatch(const Params& p) {
+  bool ok = true;
+  for (auto& d : paramDefs()) {
+    if (!isLocked(d.key) || fabs(p.*(d.ptr) - g_rstParams.*(d.ptr)) < 1e-9) continue;
+    fprintf(stderr, "  %s %s is %s in the restart file but %s in the namelist; it can't change when continuing a run\n", ui::bang(), d.key,
+            fmtVal(d, g_rstParams).c_str(), fmtVal(d, p).c_str());
+    ok = false;
+  }
+  return ok;
+}
+
 // Interactive menu. Returns true to run with the chosen settings.
 // pick: start by choosing a preset; otherwise go straight to the current settings.
 static bool menu(Params& p, const DeviceInfo& dev, bool pick = true) {
@@ -205,19 +252,27 @@ static bool menu(Params& p, const DeviceInfo& dev, bool pick = true) {
     const auto& pl = presetList();
     for (size_t i = 0; i < pl.size(); i++) printf("   %s%zu%s  %s\n", ui::accent(), i + 1, ui::rst(), pl[i].label);
     printf("   %s%zu%s  Load settings from a namelist file\n", ui::accent(), pl.size() + 1, ui::rst());
+    printf("   %s%zu%s  Continue a run from a restart file (.vlr)\n", ui::accent(), pl.size() + 2, ui::rst());
     printf("   %sq%s  Quit\n", ui::accent(), ui::rst());
     for (;;) {
       std::string c = ask("\n" + ui::prompt("Choice [1]: "));
       if (c == "q" || c == "Q") return false;
       if (c.empty()) c = "1";
       char* end; long k = strtol(c.c_str(), &end, 10);
-      if (*end == 0 && k >= 1 && k <= (long)pl.size()) { applyPreset(p, pl[k - 1].key); break; }
+      if (*end == 0 && k >= 1 && k <= (long)pl.size()) { g_rst = nullptr; applyPreset(p, pl[k - 1].key); break; }
+      if (*end == 0 && k == (long)pl.size() + 2) {
+        std::string f = ask(ui::prompt("Restart file (drag it here, or type its path): "));
+        if (f.size() >= 2 && (f[0] == '"' || f[0] == '\'') && f.back() == f[0]) f = f.substr(1, f.size() - 2);
+        if (f.empty() || !loadRestart(f, p)) continue;
+        printf("  Continuing from t = %s. Set timax (the total run length) past that, change any other settings, then r.\n", fmtTime(g_rst->ms.t).c_str());
+        break;
+      }
       if (*end == 0 && k == (long)pl.size() + 1) {
         std::string f = ask(ui::prompt("Namelist file [namelist.input]: ")); if (f.empty()) f = "namelist.input";
         std::string err; std::vector<std::string> warn; Params q;
         if (!readNamelist(f, q, err, warn)) { printf("  %s %s\n", ui::bang(), err.c_str()); continue; }
         for (auto& w : warn) printf("  note: %s\n", w.c_str());
-        p = q; break;
+        g_rst = nullptr; p = q; break;
       }
       printf("  %s Type a number from the list, or q\n", ui::bang());
     }
@@ -234,6 +289,7 @@ static bool menu(Params& p, const DeviceInfo& dev, bool pick = true) {
 #if VL_GPU
       if (Model3D::deviceBytes(p) > 0.95 * dev.freeBytes) { printf("  %s Not enough GPU memory for this grid. Lower nx, ny or nz.\n", ui::bang()); continue; }
 #endif
+      if (!timaxOk(p)) continue;
       return true;
     }
     if (c == "s" || c == "S") {
@@ -371,9 +427,12 @@ static int run(const Params& p, const std::string& outDir, bool interactive) {
   const std::string base = joinPath(runDir, runName);
   const std::string ncName = base + ".nc", csvName = base + "_timeseries.csv", nmlName = base + "_namelist.input";
 
-  printf("\n  Setting up the model...\n");
-  Model3D m; m.init(p);
+  const RestartFile* rf = g_rst;
+  printf("\n  Setting up the model%s...\n", rf ? " from the restart file" : "");
+  Model3D m; m.init(p, rf ? &rf->ms : nullptr);
   const int NX = m.NX, NY = m.NY, NZ = m.NZ; const long n = m.n;
+  const double tEnd = p.timax * 60, tStart = m.t;
+  Terrain ter; ter.init(p, m, tEnd, rf ? &rf->ts : nullptr);
 
   // NetCDF file
   std::vector<float> xs(NX), ys(NY), zs(NZ);
@@ -385,6 +444,7 @@ static int run(const Params& p, const std::string& outDir, bool interactive) {
     { "source", true, std::string("VortexLab ") + VL_VERSION + ": simplified CM1-style 3D Boussinesq vortex model (" + (VL_GPU ? "CUDA" : "CPU") + " build)", 0 },
     { "history", true, std::string("Created ") + stampb, 0 }, { "param_preset", true, p.preset, 0 }, { "param_output_vars", true, p.output_vars, 0 },
   };
+  if (rf) g.push_back({ "restart_from", true, absPath(rf->path), 0 });
   for (auto& d : paramDefs()) {
     if (d.type == P_CHOICE) g.push_back({ std::string("param_") + d.key, true, fmtVal(d, p), 0 });
     else g.push_back({ std::string("param_") + d.key, false, "", p.*(d.ptr) });
@@ -395,7 +455,7 @@ static int run(const Params& p, const std::string& outDir, bool interactive) {
   if (!g_noNc && !nc.open(ncName, NX, NY, NZ, xs, ys, zs, g, v3)) { fprintf(stderr, "  %s Cannot create %s\n", ui::bang(), ncName.c_str()); return 1; }
   FILE* csv = fopen(csvName.c_str(), "w");
   if (!csv) { fprintf(stderr, "  %s Cannot create %s\n", ui::bang(), csvName.c_str()); return 1; }
-  fprintf(csv, "time_s,dt_s,step,max_wind_sfc_ms,max_wind_ms,max_zeta_sfc_s-1,max_zeta_s-1,min_pprime_hPa,max_w_ms,min_w_ms,mean_ke_m2s-2,center_x_km,center_y_km\n");
+  fprintf(csv, "time_s,dt_s,step,max_wind_sfc_ms,max_wind_ms,max_zeta_sfc_s-1,max_zeta_s-1,min_pprime_hPa,max_w_ms,min_w_ms,mean_ke_m2s-2,center_x_km,center_y_km,trees_down,debris_flying\n");
   writeNamelist(nmlName, p);
   bool hasFog = false; for (int vi : vars) if (std::string(outVars()[vi].nc) == "fog") hasFog = true;
   if (!g_noNc) writeVisitFiles(base, ncName, p, hasFog);
@@ -410,13 +470,20 @@ static int run(const Params& p, const std::string& outDir, bool interactive) {
     if (!e.empty()) printf("  note: %s, so no movies are made.\n", e.c_str());
     else if (ff.empty()) printf("  note: ffmpeg was not found, so no movies are made. Install ffmpeg, or put ffmpeg.exe next to VL.exe.\n");
     else for (int k : kinds) {
-      if (k >= 2 && !needSfc) { sfc.init(NX, NY, m.dx, m.umove, p.timax * 60); sfc.update(m.u, m.v, m.t); needSfc = true; }   // the ground movies
+      if (k == 5 && !ter.on) { if (p.movies != "all") printf("  note: the damage movie needs trees = 'yes'; skipped.\n"); continue; }
+      if (k >= 2 && k <= 4 && !needSfc) {   // the ground movies
+        sfc.init(NX, NY, m.dx, m.umove, p.timax * 60); if (rf) restoreSwath(sfc, *rf);
+        sfc.update(m.u, m.v, m.t); needSfc = true;
+      }
       if (!fr.img) fr.init();
       Movie mv{ k, base + movieList()[k].suffix + ".mp4", nullptr, 0 };
       mv.f = openMovie(ff, mv.name, fr.W, fr.H);
       if (mv.f) movies.push_back(mv); else printf("  note: could not start ffmpeg for %s.\n", mv.name.c_str());
     }
   }
+  // the damage movie's camera follows the vortex (smoothly), from close by
+  Camera dcam; dcam.x = m.Lx / 2; dcam.y = m.Ly / 2; dcam.z = 40; dcam.zoom = 0.15;
+  double vcx = NAN, vcy = NAN;   // the latest vortex center on the grid (m)
   auto movieFrame = [&]() {
     const real* zc = nullptr;   // 3D vorticity, computed once per frame time when a movie needs it
     auto vortNow = [&]() { if (!zc) zc = m.centerVorticity(); return zc; };
@@ -424,7 +491,12 @@ static int run(const Params& p, const std::string& outDir, bool interactive) {
     for (auto& mv : movies) {
       if (!mv.f) continue;
       const unsigned char* px; const size_t bytes = (size_t)fr.W * fr.H * 3;
-      if (mv.kind == 0) px = fr.render(m.tr, NX, NY, NZ, m.dx, m.dz, sx, sy);
+      if (mv.kind == 0) px = fr.render(m.tr, NX, NY, NZ, m.dx, m.dz, sx, sy, R3_FOG, 1, 1, GroundTex(), &ter.view);
+      else if (mv.kind == 5) {
+        if (vcx == vcx && vcy == vcy) { dcam.x += 0.2 * (vcx - dcam.x); dcam.y += 0.2 * (vcy - dcam.y); }
+        unsigned char* q = fr.render(vortNow(), NX, NY, NZ, m.dx, m.dz, sx, sy, R3_GHOST, zm, zsign, GroundTex(), &ter.view, &dcam);
+        labelFrame(q, fr.W, fr.H, "Damage and debris", "trees down: " + withCommas((long)ter.treesDown()) + "    white: the vortex", m.t); px = q;
+      }
       else if (mv.kind == 1) {
         unsigned char* q = fr.render(vortNow(), NX, NY, NZ, m.dx, m.dz, sx, sy, R3_VORT, zm, zsign);
         labelFrame(q, fr.W, fr.H, "Vertical vorticity", "red = cyclonic, blue = anticyclonic", m.t); px = q;
@@ -454,43 +526,56 @@ static int run(const Params& p, const std::string& outDir, bool interactive) {
     nc.endRecord();
   };
   auto csvRow = [&](const Diag& d) {
-    fprintf(csv, "%.4f,%.5f,%ld,%.5g,%.5g,%.5g,%.5g,%.5g,%.5g,%.5g,%.5g,%.5g,%.5g\n", d.t, d.dt, d.step, d.sfcmax, d.smax, d.zvsfc, d.zvmax,
-            d.pmin, d.wmax, d.wmin, d.ke, d.cx / 1000, d.cy / 1000);
+    fprintf(csv, "%.4f,%.5f,%ld,%.5g,%.5g,%.5g,%.5g,%.5g,%.5g,%.5g,%.5g,%.5g,%.5g,%.0f,%.0f\n", d.t, d.dt, d.step, d.sfcmax, d.smax, d.zvsfc, d.zvmax,
+            d.pmin, d.wmax, d.wmin, d.ke, d.cx / 1000, d.cy / 1000, ter.treesDown(), ter.debrisFlying());
     fflush(csv);
   };
 
-  const double tEnd = p.timax * 60, tap = p.tapfrq, dDiag = tap / 8;
+  const double tap = p.tapfrq, dDiag = tap / 8;
+  // restart files: <run>_restart_<m>m<ss>s.vlr
+  auto rstName = [&](double t) { char b[64]; const int s_ = (int)lround(t); snprintf(b, sizeof b, "_restart_%03dm%02ds.vlr", s_ / 60, s_ % 60); return base + b; };
+  double lastRst = -1; std::string lastRstName;
+  auto saveRestart = [&]() {
+    const std::string nm = rstName(m.t);
+    if (writeRestart(nm, p, m, ter, needSfc ? &sfc : nullptr)) { lastRst = m.t; lastRstName = nm; return true; }
+    printf("\n  %s Could not write the restart file %s\n", ui::bang(), nm.c_str()); return false;
+  };
+  auto nextMultiple = [&](double t, double every) { return (floor(t / every + 1e-9) + 1) * every; };
   ui::section("Run");
   printf("  Writing ");
   if (!g_noNc) printf("%s%s%s\n          ", ui::gray(), ncName.c_str(), ui::rst());
   printf("%s%s%s\n          %s%s%s\n", ui::gray(), csvName.c_str(), ui::rst(), ui::gray(), nmlName.c_str(), ui::rst());
   for (auto& mv : movies) printf("          %s%s%s\n", ui::gray(), mv.name.c_str(), ui::rst());
-  printf("  Press %sCtrl+C%s to stop early (the files stay valid).\n\n", ui::bold(), ui::rst());
+  if (rf) printf("  Continuing from %s at t = %s\n", rf->path.c_str(), fmtTime(tStart).c_str());
+  printf("  Press %sCtrl+C%s to stop early (the files stay valid, and a restart file is written).\n\n", ui::bold(), ui::rst());
   printf("%s   time (m:s)   dt (s)    step  max wind   max w   min w   min p'   max zeta   steps/s   frame%s\n", ui::accent(), ui::rst());
   printf("%s                                   (m/s)   (m/s)   (m/s)    (hPa)      (1/s)%s\n", ui::gray(), ui::rst());
 
   m.makeFrame(); Diag d = m.diagnostics(); csvRow(d); writeFrame(); movieFrame();
-  auto t0 = std::chrono::steady_clock::now(); long step0 = 0; auto tLast = t0;
+  auto t0 = std::chrono::steady_clock::now(); const long step0 = m.nstep; auto tLast = t0;
   auto rowText = [&](const Diag& dd, double sps, const char* tail) {
     printf("  %10s  %7.3f  %6ld  %8.2f  %6.2f  %6.2f  %7.2f  %9.4f  %8.1f   %s", fmtTime(dd.t).c_str(), dd.dt, dd.step, dd.smax, dd.wmax, dd.wmin, dd.pmin, dd.zvmax, sps, tail);
   };
   rowText(d, 0, ""); printf("%s1%s%s\n", ui::strong(), ui::rst(), ui::eol());
-  double nextOut = tap, nextDiag = dDiag, nextMovie = p.movie_frq; int frame = 1;
+  double nextOut = nextMultiple(tStart, tap), nextDiag = tStart + dDiag, nextMovie = nextMultiple(tStart, p.movie_frq); int frame = 1;
+  double nextRst = p.rstfrq > 0 ? nextMultiple(tStart, p.rstfrq) : 1e300;
   signal(SIGINT, onSigint);
   while (m.t < tEnd - 1e-9 && !g_stop) {
-    m.dtLimit = std::min(std::min(nextOut, tEnd), movies.empty() ? 1e300 : nextMovie) - m.t;   // land exactly on output times
+    m.dtLimit = std::min(std::min(std::min(nextOut, tEnd), movies.empty() ? 1e300 : nextMovie), nextRst) - m.t;   // land exactly on output times
     m.step();
     if (m.blown) {
       printf("\n\n  %s The model became numerically unstable at t = %.1f s (winds blew up).\n", ui::bang(), m.t);
       printf("    Try a lower cfl, a smaller dtmax, more diffusion (larger kconst or kdiff6), or a coarser grid.\n");
       break;
     }
+    ter.step(m);
     if (needSfc) sfc.update(m.u, m.v, m.t);
     if (!movies.empty() && (m.t >= nextMovie - 1e-6 || m.t >= tEnd - 1e-6)) { movieFrame(); while (nextMovie <= m.t + 1e-6) nextMovie += p.movie_frq; }
     const bool out = m.t >= nextOut - 1e-6 || m.t >= tEnd - 1e-6;
     if (out || m.t >= nextDiag - 1e-9) {
       m.makeFrame(); d = m.diagnostics(); csvRow(d);
       nextDiag = m.t + dDiag;
+      if (d.zvsfc > 0.2 * p.movie_zeta) { vcx = d.cx - m.umove * m.t; vcy = d.cy - m.vmove * m.t; }   // a vortex at the ground: follow it
       auto tn = std::chrono::steady_clock::now();
       const double el = std::chrono::duration<double>(tn - t0).count();
       const double sps = el > 0 ? (m.nstep - step0) / el : 0;
@@ -501,18 +586,22 @@ static int run(const Params& p, const std::string& outDir, bool interactive) {
         char tail[64]; snprintf(tail, sizeof tail, "%s%-16d%s%s\n", ui::strong(), frame, ui::rst(), ui::eol());
         printf("\r"); rowText(d, sps, tail);
       } else if (std::chrono::duration<double>(tn - tLast).count() > 0.25) {
-        const double eta = m.t > 0 ? el * (tEnd - m.t) / m.t : 0;
-        const std::string tail = ui::bar(m.t / tEnd) + " " + std::to_string((int)(100 * m.t / tEnd)) + "%  ETA " + fmtTime(eta) + (ui::fancy() ? ui::eol() : "    ");
+        const double done = (m.t - tStart) / (tEnd - tStart), eta = done > 0 ? el * (1 - done) / done : 0;
+        const std::string tail = ui::bar(done) + " " + std::to_string((int)(100 * done)) + "%  ETA " + fmtTime(eta) + (ui::fancy() ? ui::eol() : "    ");
         printf("\r"); rowText(d, sps, tail.c_str()); fflush(stdout); tLast = tn;
       }
     }
+    if (m.t >= nextRst - 1e-6) { saveRestart(); while (nextRst <= m.t + 1e-6) nextRst += p.rstfrq; }
   }
+  if (!m.blown && m.t > lastRst + 1e-6) saveRestart();   // at the end (also when stopped early)
   dsync();
   const double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   fclose(csv); const int recs = nc.records(); nc.close();
   printf("\n  %s%s%s%s at t = %s after %ld steps (%.1f s of computing, %.1f steps/s).\n", ui::bold(), g_stop || m.blown ? ui::value() : ui::strong(),
-         g_stop ? "Stopped" : (m.blown ? "Ended" : "Finished"), ui::rst(), fmtTime(m.t).c_str(), m.nstep, el, el > 0 ? m.nstep / el : 0);
+         g_stop ? "Stopped" : (m.blown ? "Ended" : "Finished"), ui::rst(), fmtTime(m.t).c_str(), m.nstep - step0, el, el > 0 ? (m.nstep - step0) / el : 0);
   if (!g_noNc) printf("  Wrote %d frames to %s\n", recs, ncName.c_str());
+  if (ter.on) printf("  %s trees knocked down\n", withCommas((long)ter.treesDown()).c_str());
+  if (!lastRstName.empty()) printf("  Restart file: %s\n    continue it with:  VL.exe --restart \"%s\"   (menu: Continue a run)\n", lastRstName.c_str(), lastRstName.c_str());
   if (!movies.empty()) {
     printf("  Finishing the movies...\r"); fflush(stdout);
     for (auto& mv : movies) {
@@ -526,6 +615,7 @@ static int run(const Params& p, const std::string& outDir, bool interactive) {
   }
   sfc.release();
   fr.release();
+  ter.release();
   if (!g_noNc) {
 #ifdef _WIN32
   ui::section("View it");
@@ -547,6 +637,8 @@ static void usage() {
   printf("  VL.exe                      interactive menu (pick a preset, change settings, run)\n");
   printf("  VL.exe --namelist [file]    run from a namelist file (default: namelist.input)\n");
   printf("  VL.exe --advanced [file]    same as --namelist\n");
+  printf("  VL.exe --restart FILE.vlr   continue a run from a restart file, with its settings and a longer timax\n");
+  printf("                              (add --namelist [file] to continue with those settings; the grid can't change)\n");
   printf("  Options:  --out DIR     folder for the run folders (default: output); each run gets its own folder in it\n");
   printf("            --no-nc       do not write the NetCDF (.nc) file; the time series, settings and movies are still written\n");
   printf("            --device N    use GPU number N (default 0)\n");
@@ -555,7 +647,7 @@ static void usage() {
 }
 
 int main(int argc, char** argv) {
-  std::string nml, outDir = "output"; bool useNml = false; int device = 0;
+  std::string nml, outDir = "output", rstPath; bool useNml = false; int device = 0;
   ui::init();
   { std::error_code e; g_exeDir = std::filesystem::absolute(argv[0], e).parent_path().string(); }
 #ifdef SIGPIPE
@@ -568,6 +660,7 @@ int main(int argc, char** argv) {
       if (i + 1 < argc && argv[i + 1][0] != '-') nml = argv[++i];
     } else if (a == "--out" && i + 1 < argc) outDir = argv[++i];
     else if (a == "--no-nc") g_noNc = true;
+    else if ((a == "--restart" || a == "-r") && i + 1 < argc) rstPath = argv[++i];
     else if (a == "--device" && i + 1 < argc) device = atoi(argv[++i]);
     else if (a == "--help" || a == "-h" || a == "/?") { usage(); return 0; }
     else { fprintf(stderr, "Unknown option '%s'\n\n", a.c_str()); usage(); return 1; }
@@ -582,6 +675,24 @@ int main(int argc, char** argv) {
   }
 
   Params p;
+  if (!rstPath.empty()) {   // continue a run: the restart file's settings, or a namelist's
+    if (!loadRestart(rstPath, p)) return 1;
+    if (useNml) {
+      if (nml.empty()) nml = fileExists("namelist.input") ? "namelist.input" : "namelist.inputs";
+      std::string err; std::vector<std::string> warn; Params q;
+      if (!readNamelist(nml, q, err, warn)) { fprintf(stderr, "\n  %s %s: %s\n", ui::bang(), nml.c_str(), err.c_str()); return 1; }
+      for (auto& w : warn) printf("  note (%s): %s\n", nml.c_str(), w.c_str());
+      if (!lockedMatch(q)) return 1;
+      p = q;
+    }
+    ui::section(std::string("Continuing ") + rstPath + "  (preset: " + p.preset + ")");
+    printSummary(p, dev);
+    if (!timaxOk(p)) { printf("    (continue with:  VL.exe --restart FILE --namelist settings.input  and a larger timax there)\n"); return 1; }
+#if VL_GPU
+    if (Model3D::deviceBytes(p) > 0.95 * dev.freeBytes) { fprintf(stderr, "  %s Not enough GPU memory for this grid.\n", ui::bang()); return 1; }
+#endif
+    return run(p, outDir, false);
+  }
   if (useNml) {
     if (nml.empty()) nml = fileExists("namelist.input") ? "namelist.input" : fileExists("namelist.inputs") ? "namelist.inputs" : "namelist.input";
     if (!fileExists(nml)) {
@@ -604,6 +715,7 @@ int main(int argc, char** argv) {
   for (bool pick = true;; pick = false) {
     if (!menu(p, dev, pick)) return 0;
     run(p, outDir, true);
+    if (g_rst) { g_rst = nullptr; printf("  (The next run starts from the beginning; pick Continue in the start menu to go on from a restart file.)\n"); }
     g_stop = 0;   // a run stopped with Ctrl+C should not stop the next one
     const std::string a = ask("\n" + ui::prompt("Press Enter to go back to the menu, or q to quit: "));
     if (a == "q" || a == "Q") return 0;

@@ -68,11 +68,23 @@
   fog_time     = 60,            ! Time for the fog to build up where it forms (smaller = thicker) [s]
   fog_top      = 2,             ! Lifted fog evaporates above this height (0 = never) [km]
 
+ ! ---- Terrain ----
+  ground       = 'grass',       ! Ground surface in the fog movie: grass grid
+  trees        = 'yes',         ! Trees: slow the wind near the ground, break in strong wind (debris, damage path): no yes
+  tree_layout  = 'patches',     ! Where the trees are: patches everywhere
+  tree_cover   = 0.5,           ! Fraction of the ground covered by forest (patches)
+  tree_patch_size = 0.4,           ! Typical size of a forest patch (patches) [km]
+  tree_height  = 18,            ! Typical tree height [m]
+  tree_break   = 12,            ! Wind that breaks a typical tree (each tree +-25%) [m/s]
+  tree_drag    = 0.04,          ! Canopy drag on the wind, Cd x leaf area density (0 = none) [1/m]
+  tree_debris  = 40,            ! Debris pieces thrown up by each broken tree (0 = none)
+
  ! ---- Output ----
   tapfrq       = 10,            ! Output interval (saved 3D frames) [s]  (CM1: tapfrq)
+  rstfrq       = 0,             ! Restart file interval (0 = only at the end of the run) [s]  (CM1: rstfrq)
   movie        = 'on',          ! Make .mp4 movies as the run goes (needs ffmpeg); which ones: movies: off on
   movie_frq    = 120,           ! Movie frame interval (the movies play 60 frames per second) [s]
   movie_zeta   = 1,             ! Vorticity movies: full red / blue at this vorticity [1/s]
-  output_vars  = ' fog zvort winterp wspd', ! which 3D fields to write: all, or a list of fog zvort winterp wspd uinterp vinterp prspert thpert kmh
-  movies       = 'all',         ! which movies to make: all, or a list of fog vort sfcvort sfcwind swath
+  output_vars  = 'fog zvort winterp wspd', ! which 3D fields to write: all, or a list of fog zvort winterp wspd uinterp vinterp prspert thpert kmh
+  movies       = 'all',         ! which movies to make: all, or a list of fog vort sfcvort sfcwind swath damage
  /
