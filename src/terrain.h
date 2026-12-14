@@ -113,12 +113,12 @@ struct Terrain {
     if (p.tree_drag > 0) {
       std::vector<real> cz(m.NZ, 0);
       for (int k = 0; k < m.NZ; k++) {
-        const double lo = k * m.dz, hi = (k + 1) * m.dz, top = p.tree_height;
-        cz[k] = (real)(std::max(0.0, std::min(hi, top) - lo) / m.dz);
+        const double lo = m.zwH[k], hi = m.zwH[k + 1], top = p.tree_height;
+        cz[k] = (real)(std::max(0.0, std::min(hi, top) - lo) / (hi - lo));
       }
       to_dev(m.caz, cz.data(), m.NZ); m.canopy = true;
-      nextCanopy = -1e30; canopyMap(m);
     }
+    nextCanopy = -1e30; canopyMap(m);
     view.trees = 1; view.GI0 = GI0; view.GJ0 = GJ0; view.TW = TW; view.TH = TH; view.cs = (float)cs; view.th = (float)p.tree_height;
     view.hmax = (float)(1.25 * p.tree_height + 1);   // tallest crown top: 1.3 x height x 0.96
     view.seed = seed; view.st = st; view.dir = dir;
@@ -131,28 +131,39 @@ struct Terrain {
     on = false;
   }
 
-  // Canopy drag per model column: Cd*a times the fraction of the column under standing crowns
-  // (broken trees count a quarter). Refreshed every second of model time.
+  // Per model column, refreshed every second of model time:
+  //   canopy drag: Cd*a times the fraction of the column under standing crowns (broken trees count a quarter)
+  //   surface drag: log law with the roughness of the ground there: grass (z0), forest floor, broken trees
   void canopyMap(Model3D& m) {
-    if (!on || p.tree_drag <= 0 || m.t < nextCanopy) return;
+    if (!on || m.t < nextCanopy) return;
     nextCanopy = m.t + 1;
     const int NX = m.NX, TW_ = TW, TH_ = TH, GI0_ = GI0, GJ0_ = GJ0; const uint32_t sd = seed;
     const float dx = (float)m.dx, csf = (float)cs, th = (float)p.tree_height, sx = (float)(m.umove * m.t), sy = (float)(m.vmove * m.t);
     const float drag = (float)p.tree_drag, ia = 1 / (dx * dx);
-    const unsigned char* ST = st; real* CDA = m.cda;
+    const bool rough = p.z0 > 0;
+    const float lz0 = (float)log(std::max(p.z0, 1e-5)), lzf = (float)log(p.tree_drag > 0 ? 0.3 : 1.0), lzb = (float)log(0.2);   // ln z0: ground, forest floor, broken trees
+    const float lz1 = (float)log(m.zcH[0]);
+    const unsigned char* ST = st; real* CDA = m.cda; real* CDM = m.cdm;
     pfor(m.nh, LAMBDA(long q) {
       const int i = (int)(q % NX), j = (int)(q / NX);
       const float x0 = i * dx + sx, y0 = j * dx + sy;
       const int a0 = (int)floorf((x0 - csf) / csf) - GI0_, a1 = (int)floorf((x0 + dx) / csf) - GI0_;
       const int b0 = (int)floorf((y0 - csf) / csf) - GJ0_, b1 = (int)floorf((y0 + dx) / csf) - GJ0_;
-      float area = 0;
+      float area = 0, as = 0, ab = 0;
       for (int b = b0 < 0 ? 0 : b0; b <= b1 && b < TH_; b++) for (int a = a0 < 0 ? 0 : a0; a <= a1 && a < TW_; a++) {
         const unsigned char s = ST[(long)b * TW_ + a]; if (!s) continue;
         const TreeGeom g = treeGeom(a + GI0_, b + GJ0_, csf, th, sd);
         if (g.x < x0 || g.x >= x0 + dx || g.y < y0 || g.y >= y0 + dx) continue;   // count each tree in one column
-        area += (s == 1 ? 1.f : 0.25f) * 3.14159f * g.rc * g.rc;
+        const float ar = 3.14159f * g.rc * g.rc;
+        area += (s == 1 ? 1.f : 0.25f) * ar; if (s == 1) as += ar; else ab += ar;
       }
       CDA[q] = (real)(drag * fminf(area * ia, 1.f));
+      if (rough) {
+        float fs = fminf(as * ia, 1.f), fb = fminf(ab * ia, 1.f - fs);
+        const float lz = lz0 + fs * (lzf - lz0) + fb * (lzb - lz0);
+        const float a = 0.4f / fmaxf(lz1 - lz, 0.7f);
+        CDM[q] = (real)(a * a);
+      }
     });
   }
 
@@ -161,14 +172,15 @@ struct Terrain {
     if (!on) return;
     canopyMap(m);
     const int NX = m.NX, NY = m.NY, NZ = m.NZ, TW_ = TW, GI0_ = GI0, GJ0_ = GJ0; const uint32_t sd = seed;
-    const float dx = (float)m.dx, idx = (float)(1 / m.dx), dz = (float)m.dz, idz = (float)(1 / m.dz), Lx = (float)m.Lx, Ly = (float)m.Ly, Hm = (float)m.H;
+    const float dx = (float)m.dx, idx = (float)(1 / m.dx), Lx = (float)m.Lx, Ly = (float)m.Ly, Hm = (float)m.H;
     const float csf = (float)cs, th = (float)p.tree_height, sx = (float)(m.umove * m.t), sy = (float)(m.vmove * m.t);
     const float um = (float)m.umove, vm = (float)m.vmove, brk = (float)p.tree_break, dt = (float)m.dt, kt = (float)std::max(p.kconst, 1.0);
     const int nd = (int)p.tree_debris; const long NP_ = NP; const uint32_t stepId = (uint32_t)m.nstep;
-    const real *U = m.u, *V = m.v, *W = m.w, *EG = m.edge;
+    const real *U = m.u, *V = m.v, *W = m.w, *EG = m.edge; const float *ZLC = m.zlutC, *ZLW = m.zlutW;
+    const int sec = (int)floor(m.t); const bool gusts = p.tree_gusts > 0.5;
     unsigned char* ST = st; float* DIR = dir; unsigned* CNT = cnt;
     float *PX = px, *PY = py, *PZ = pz, *PVX = pvx, *PVY = pvy, *PVZ = pvz, *PVT = pvt, *PSZ = psz; unsigned char *PST = pst, *PK = pk;
-    (void)dz;
+    (void)dx;
     // only the trees under the domain now can break
     const int ca = std::max(0, (int)floor(sx / cs) - GI0 - 1), cb = std::min(TW - 1, (int)floor((sx + m.Lx) / cs) - GI0 + 1);
     const int ra = std::max(0, (int)floor(sy / cs) - GJ0 - 1), rb = std::min(TH - 1, (int)floor((sy + m.Ly) / cs) - GJ0 + 1);
@@ -182,9 +194,14 @@ struct Terrain {
       if (xg < 0 || yg < 0 || xg >= Lx || yg >= Ly) return;   // scenery outside the domain
       int ii = (int)(xg * idx), jj = (int)(yg * idx); if (ii > NX - 1) ii = NX - 1; if (jj > NY - 1) jj = NY - 1;
       if (EG[(long)jj * NX + ii] > 0.5f) return;   // the open-side zone
-      float uc, vc; sfcWind(U, V, NX, NY, idx, um, vm, xg, yg, uc, vc);
+      // the wind at the tree top, with gusts: u* from the log law over the forest (z0 ~ 1 m), and a
+      // random gust each second (most small, a few up to ~1.8x the wind), the same after a restart
+      const float kz = zIndex(ZLC, g.h, Hm);
+      const float uc = sampleStag(U, NX, NY, NZ, xg * idx, yg * idx - 0.5f, kz) + um, vc = sampleStag(V, NX, NY, NZ, xg * idx - 0.5f, yg * idx, kz) + vm;
       const float spd = sqrtf(uc * uc + vc * vc);
-      if (spd < brk * g.strength) return;
+      const float r = hf(thash((uint32_t)gi, (uint32_t)gj, sd ^ (0x2545f491u * (uint32_t)(sec + 1))));
+      const float gust = gusts ? spd * (1.f + 0.4f / logf(fmaxf(g.h, 2.f)) * 2.4f * 2.5f * r * r) : spd;
+      if (gust < brk * g.strength) return;
       ST[q] = 2;
       DIR[q] = atan2f(vc, uc) + 0.6f * (hf(thash((uint32_t)gi, (uint32_t)gj, sd ^ 0x7f4a7c15u)) - 0.5f);
       if (nd <= 0) return;
@@ -215,9 +232,10 @@ struct Terrain {
         return;
       }
       if (!inside) { PST[s] = 0; return; }   // gone with the wind
-      const float ua = sampleStag(U, NX, NY, NZ, xg * idx, yg * idx - 0.5f, z * idz - 0.5f) + um;
-      const float va = sampleStag(V, NX, NY, NZ, xg * idx - 0.5f, yg * idx, z * idz - 0.5f) + vm;
-      const float wa = sampleStag(W, NX, NY, NZ + 1, xg * idx - 0.5f, yg * idx - 0.5f, z * idz);
+      const float kc = zIndex(ZLC, z, Hm), kw = zIndex(ZLW, z, Hm);   // stretched levels
+      const float ua = sampleStag(U, NX, NY, NZ, xg * idx, yg * idx - 0.5f, kc) + um;
+      const float va = sampleStag(V, NX, NY, NZ, xg * idx - 0.5f, yg * idx, kc) + vm;
+      const float wa = sampleStag(W, NX, NY, NZ + 1, xg * idx - 0.5f, yg * idx - 0.5f, kw);
       // inertia: the velocity relaxes to the wind (+ fall speed) with response time vt/g (exact for any dt)
       const float vt = PVT[s], e = expf(-dt * 9.81f / vt), wt = wa - vt;
       const float vx = ua + (PVX[s] - ua) * e, vy = va + (PVY[s] - va) * e, vz = wt + (PVZ[s] - wt) * e;

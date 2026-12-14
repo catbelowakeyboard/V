@@ -34,7 +34,7 @@ static volatile sig_atomic_t g_stop = 0;
 static bool g_noNc = false;   // --no-nc: skip the NetCDF file (and the VisIt files that open it)
 // continuing a run: the restart file, and the settings it was made with (some can't change)
 static RestartFile* g_rst = nullptr; static Params g_rstParams;
-static const char* kLocked[] = { "nx", "ny", "nz", "L", "H", "follow_domain", "seed", "trees", "tree_layout", "tree_cover", "tree_patch_size", "tree_height" };
+static const char* kLocked[] = { "nx", "ny", "nz", "L", "H", "dz_bot", "follow_domain", "seed", "trees", "tree_layout", "tree_cover", "tree_patch_size", "tree_height" };
 static bool isLocked(const char* key) { for (auto k : kLocked) if (strcmp(k, key) == 0) return true; return false; }
 static void onSigint(int) { g_stop = 1; }
 
@@ -131,8 +131,9 @@ static void printSummary(const Params& p, const DeviceInfo& dev) {
   const GridInfo g = gridInfo(p);
   std::string e; const int nv = (int)parseOutVars(p.output_vars, e).size();
   const double frames = floor(p.timax * 60 / p.tapfrq + 1e-9) + 1 + (fmod(p.timax * 60, p.tapfrq) > 1e-6 ? 1 : 0);
-  printf("  %s Grid %s%d x %d x %d%s = %s cells; dx = dy = %.1f m, dz = %.1f m; domain %.2f x %.2f x %.2f km\n",
-         ui::dot(), ui::bold(), (int)p.nx, (int)p.ny, (int)p.nz, ui::rst(), withCommas(g.cells).c_str(), g.dx, g.dz, p.L, g.ly, p.H);
+  printf("  %s Grid %s%d x %d x %d%s = %s cells; dx = dy = %.1f m, dz = %.1f m at the ground to %.1f m at the top; domain %.2f x %.2f x %.2f km\n",
+         ui::dot(), ui::bold(), (int)p.nx, (int)p.ny, (int)p.nz, ui::rst(), withCommas(g.cells).c_str(), g.dx, g.dz, 2 * p.H * 1000 / p.nz - g.dz, p.L, g.ly, p.H);
+  { std::vector<double> zw; const std::string e = verticalGrid(p, zw); if (!e.empty()) printf("  %s %s%s%s\n", ui::dot(), ui::alert(), e.c_str(), ui::rst()); }
   const double need = Model3D::deviceBytes(p);
 #if VL_GPU
   const bool big = need > 0.95 * dev.freeBytes;
@@ -215,6 +216,12 @@ static bool editSetting(Params& p, int num) {
   p.preset = "custom"; return true;
 }
 
+// settings that only make sense together (the vertical grid)
+static bool gridOk(const Params& p) {
+  std::vector<double> zw; const std::string e = verticalGrid(p, zw);
+  if (e.empty()) return true;
+  printf("  %s %s\n", ui::bang(), e.c_str()); return false;
+}
 // continuing a run: timax has to reach past the restart time
 static bool timaxOk(const Params& p) {
   if (!g_rst || p.timax * 60 > g_rst->ms.t + 1e-6) return true;
@@ -289,7 +296,7 @@ static bool menu(Params& p, const DeviceInfo& dev, bool pick = true) {
 #if VL_GPU
       if (Model3D::deviceBytes(p) > 0.95 * dev.freeBytes) { printf("  %s Not enough GPU memory for this grid. Lower nx, ny or nz.\n", ui::bang()); continue; }
 #endif
-      if (!timaxOk(p)) continue;
+      if (!timaxOk(p) || !gridOk(p)) continue;
       return true;
     }
     if (c == "s" || c == "S") {
@@ -438,7 +445,7 @@ static int run(const Params& p, const std::string& outDir, bool interactive) {
   std::vector<float> xs(NX), ys(NY), zs(NZ);
   for (int i = 0; i < NX; i++) xs[i] = (float)((i + 0.5) * m.dx);
   for (int j = 0; j < NY; j++) ys[j] = (float)((j + 0.5) * m.dx);
-  for (int k = 0; k < NZ; k++) zs[k] = (float)((k + 0.5) * m.dz);
+  for (int k = 0; k < NZ; k++) zs[k] = (float)m.zcH[k];   // stretched levels
   std::vector<NcWriter::Att> g = {
     { "Conventions", true, "CF-1.6", 0 }, { "title", true, "VortexLab 3D output", 0 },
     { "source", true, std::string("VortexLab ") + VL_VERSION + ": simplified CM1-style 3D Boussinesq vortex model (" + (VL_GPU ? "CUDA" : "CPU") + " build)", 0 },
@@ -475,7 +482,7 @@ static int run(const Params& p, const std::string& outDir, bool interactive) {
         sfc.init(NX, NY, m.dx, m.umove, p.timax * 60); if (rf) restoreSwath(sfc, *rf);
         sfc.update(m.u, m.v, m.t); needSfc = true;
       }
-      if (!fr.img) fr.init();
+      if (!fr.img) { fr.init(); fr.zlut = m.zlutC; }
       Movie mv{ k, base + movieList()[k].suffix + ".mp4", nullptr, 0 };
       mv.f = openMovie(ff, mv.name, fr.W, fr.H);
       if (mv.f) movies.push_back(mv); else printf("  note: could not start ffmpeg for %s.\n", mv.name.c_str());
@@ -687,6 +694,7 @@ int main(int argc, char** argv) {
     }
     ui::section(std::string("Continuing ") + rstPath + "  (preset: " + p.preset + ")");
     printSummary(p, dev);
+    if (!gridOk(p)) return 1;
     if (!timaxOk(p)) { printf("    (continue with:  VL.exe --restart FILE --namelist settings.input  and a larger timax there)\n"); return 1; }
 #if VL_GPU
     if (Model3D::deviceBytes(p) > 0.95 * dev.freeBytes) { fprintf(stderr, "  %s Not enough GPU memory for this grid.\n", ui::bang()); return 1; }
@@ -709,6 +717,7 @@ int main(int argc, char** argv) {
 #if VL_GPU
     if (Model3D::deviceBytes(p) > 0.95 * dev.freeBytes) { fprintf(stderr, "  %s Not enough GPU memory for this grid. Lower nx, ny or nz.\n", ui::bang()); return 1; }
 #endif
+    if (!gridOk(p)) return 1;
     return run(p, outDir, false);
   }
   // after each run, back to the menu with the same settings; q quits

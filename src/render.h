@@ -32,7 +32,8 @@ struct FogRenderer {
   static constexpr int W = 640, H = 360;   // smaller frames keep CPU runs quick
 #endif
   unsigned char* img = nullptr;            // W*H*3 RGB on the device
-  float* depth = nullptr;                  // per pixel: how far the view reaches (opaque surface or thick fog), for the debris
+  float* depth = nullptr;
+  const float* zlut = nullptr;             // height -> fractional level index (stretched levels); null: even levels                  // per pixel: how far the view reaches (opaque surface or thick fog), for the debris
   std::vector<unsigned char> host;
 
   void init() { img = dalloc<unsigned char>((size_t)W * H * 3); depth = dalloc<float>((size_t)W * H); host.resize((size_t)W * H * 3); }
@@ -67,7 +68,7 @@ struct FogRenderer {
     const float far_ = (float)(4 * dist), gsx = (float)fmod(sx, 250.0), gsy = (float)fmod(sy, 250.0);
     const int W_ = W, H_ = H; const long nh = (long)NX * NY; const bool vo = vort, ghost = mode == R3_GHOST; const float izm = 1 / zmax;
     const float* GF = gt.f; const int gw = gt.w, gny = gt.ny, gcm = gt.cmap; const float gsh = (float)gt.shift, gzm = gt.zmax, gzs = gt.zsign, gidx = (float)(1 / dx);
-    unsigned char* out = img; float* DEP = depth;
+    unsigned char* out = img; float* DEP = depth; const float* ZL = zlut;
     const bool ter = tv != nullptr; const TerrainView TV = tv ? *tv : TerrainView();
     const float fsx = (float)sx, fsy = (float)sy, pang = 2 * thf / H_;   // pixel angle (rad)
 
@@ -136,7 +137,7 @@ struct FogRenderer {
         for (float t = t0 + ds * (h & 1023) / 1024.f; t < t1 && T > 0.01f; t += ds) {
           const float x = ox + t * dxr, y = oy + t * dyr, z = oz + t * dzr;
           // trilinear sample of the cell-centered fog
-          float gi = x * idx - 0.5f, gj = y * idx - 0.5f, gk = z * idz - 0.5f;
+          float gi = x * idx - 0.5f, gj = y * idx - 0.5f, gk = ZL ? zIndex(ZL, z, lz) : z * idz - 0.5f;
           gi = fminf(fmaxf(gi, 0.f), (float)(NX - 1)); gj = fminf(fmaxf(gj, 0.f), (float)(NY - 1)); gk = fminf(fmaxf(gk, 0.f), (float)(NZ - 1));
           const int i0 = (int)gi, j0 = (int)gj, k0 = (int)gk;
           const int i1 = i0 + 1 < NX ? i0 + 1 : i0, j1 = j0 + 1 < NY ? j0 + 1 : j0, k1 = k0 + 1 < NZ ? k0 + 1 : k0;

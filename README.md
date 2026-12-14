@@ -75,16 +75,18 @@ prints plain text instead. After a run it goes back to the menu with the same se
   - `tree_height`: typical height (each tree 0.7 to 1.3 times it).
   - **Canopy drag** (`tree_drag`, Cd x leaf area density): the trees slow the wind in the
     lowest levels, so the vortex feels a rougher ground. Broken trees drag less.
-  - **Trees knocked down**: a tree breaks when the surface wind passes `tree_break` (each tree
-    +-25%). It falls in the direction the wind blew, so the damage path shows the pattern of
+  - **Trees knocked down**: a tree breaks when the wind at its top passes `tree_break` (each
+    tree +-25%). With `tree_gusts = 'on'` (default) each tree also feels random gusts every
+    second (most small, a few up to about 1.8 times the steady wind, as over a real forest),
+    so the damage is patchy like real treefall. It falls in the direction the wind blew, so the damage path shows the pattern of
     the wind: the curved, converging treefall of a real tornado track.
   - **Debris**: each broken tree throws up `tree_debris` pieces, leaves and branches, that the
     3D wind carries with some inertia (they lag the wind and fall at their own speed). They land,
     get picked up again by strong wind, or leave through the open sides.
   - Trees under the domain can break; the forest around it is scenery to the horizon.
-  - The model's winds are smooth averages over a grid cell, weaker than real gusts, so
-    `tree_break` is lower than real trees need (12 m/s by default; 24 m/s in `translate` and
-    `spindown`, whose vortex is stronger).
+  - The model's winds are smooth averages over a grid cell, so `tree_break` is a bit lower
+    than real trees need (20 m/s by default; 38 m/s in `translate` and `spindown`, whose
+    vortex is stronger). With `tree_gusts = 'off'` use about 0.6 times these.
 
 ## Restart files
 
@@ -95,17 +97,39 @@ winds and fog, the fog patches, the trees and debris, and the swath.
 
 To continue a run, use **Continue a run from a restart file** in the menu (you can drag the
 file into the window), set `timax` (the total run length, so past the restart time) and
-change any other setting, or run `VL.exe --restart FILE.vlr --namelist [file]`. The grid,
+change any other setting, or run `VL.exe --restart FILE.vlr --namelist [file]`. The grid (with `dz_bot`),
 `follow_domain`, `seed` and the tree layout can't change. The continued run gets its own
 folder, and its time carries on from the restart time. Continuing gives the same result as
 running straight through.
 
 ## Open sides
 
-The box is open at the sides. In an edge zone (`edge`, a fraction of the domain width),
-everything (wind, warm air, fog) is pulled back to the calm background within about 20 s,
-so whatever leaves the box is gone and nothing comes back in from the other side. The
-ground is solid (free-slip, no-slip, or with surface drag) and the top is a lid.
+The box is open at the sides. In an edge zone (`edge`, a fraction of the domain width,
+0.1 by default), only the storm's disturbance (its extra wind, warm air and fog) is
+removed, so air flowing in brings the plain background wind. The pull starts very gently
+where the zone begins and gets strong only at the very edge (within about 8 s), so the
+storm's flow fades out as it leaves instead of hitting a wall and bouncing back, and
+nothing comes back in from the other side. A vortex that drifts out of the box is gone in
+a minute or two and leaves almost nothing behind. The ground is solid (free-slip, no-slip,
+or with surface drag) and the top is a lid.
+
+## Vertical grid
+
+The levels are thin at the ground and get thicker with height, like CM1's stretched grid,
+so the funnel and the surface winds get fine levels without spending them aloft. `dz_bot`
+is the lowest level's thickness; the levels grow evenly to the top, where they are at most
+twice the even spacing `H / nz`, so the top doesn't get blocky. `dz_bot = 0` (default)
+picks 0.4 x `H / nz` (12.5 m for the default 64 levels over 2 km; the top level is then
+50 m). `dz_bot = H / nz` gives even levels. The run summary shows the spacing at the
+ground and at the top.
+
+## Surface drag
+
+With `bbc = 'semi'` (default) the ground drag follows the log law: `z0` is the ground's
+roughness length (0.03 m, short grass, by default), and the drag coefficient comes from it
+and the height of the lowest level, so it stays right when you change the grid. Forest
+floor counts as rougher ground (and still has the canopy drag on top), broken trees in
+between. `z0 = 0` uses the fixed coefficient `cd` instead.
 
 ## Follow domain
 
@@ -178,7 +202,7 @@ Dry, Boussinesq, incompressible flow on a staggered (Arakawa C) grid like CM1's,
 3-stage Runge–Kutta time stepping, an adaptive time step (`cfl`, `dtmax`), 5th-order upwind
 advection, 6th-order numerical diffusion, and constant or Smagorinsky eddy viscosity. Each
 stage ends with a pressure solve: FFTs in x and y (cuFFT on the GPU) and a tridiagonal
-solve in z. `nx` and `ny` can be any size; sizes made of small factors (2, 3, 5, 7, such as
+solve in z on the stretched levels. `nx` and `ny` can be any size; sizes made of small factors (2, 3, 5, 7, such as
 96, 120 or 160) run fastest. A steady buoyancy forcing drives the
 updraft and background rotation `fcor` sets the swirl. It runs in single precision like CM1.
 

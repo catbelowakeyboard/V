@@ -117,6 +117,19 @@ struct ModelState {
 
 struct Diag { double t, dt; long step; double sfcmax, smax, zvsfc, zvmax, pmin, wmax, wmin, ke, cx, cy; };
 
+// Vertical grid: level thickness grows linearly from dz_bot at the ground to 2 H/nz - dz_bot at
+// the top (so the top levels are never more than twice the even spacing). dz_bot = 0: 0.4 x H/nz.
+// Returns "" or what is wrong.
+inline double dzBottom(const Params& p) { return p.dz_bot > 0 ? p.dz_bot : 0.4 * p.H * 1000 / p.nz; }
+inline std::string verticalGrid(const Params& p, std::vector<double>& zw) {
+  const int NZ = (int)p.nz; const double H = p.H * 1000, even = H / NZ, b = dzBottom(p);
+  if (b >= 2 * even) { char e[200]; snprintf(e, sizeof e, "dz_bot (%g m) must be less than 2 H / nz = %g m (0 = automatic)", b, 2 * even); return e; }
+  const double t = 2 * even - b;
+  zw.assign(NZ + 1, 0);
+  for (int k = 0; k < NZ; k++) zw[k + 1] = zw[k] + (NZ > 1 ? b + (t - b) * k / (NZ - 1.0) : H);
+  for (int k = 0; k <= NZ; k++) zw[k] *= H / zw[NZ];   // exactly H
+  return "";
+}
 struct Model3D {
   Params p;
   int NX = 0, NY = 0, NZ = 0; long nh = 0, n = 0, nw = 0, nq = 0;   // nq: half-spectrum values per level
@@ -127,6 +140,10 @@ struct Model3D {
   real *u2 = 0, *v2 = 0, *w2 = 0, *b2 = 0, *tr2 = 0, *su = 0, *sv = 0, *sw = 0, *sb = 0, *st = 0;
   real *uc = 0, *vc = 0, *wc = 0, *K = 0, *phi = 0, *bf = 0, *cpz = 0;
   real *Ub = 0, *rdc = 0, *rdw = 0, *lamH = 0, *fogz = 0, *fogev = 0, *edge = 0, *fogxy = 0;
+  real *idzc = 0, *idzw = 0, *zcen = 0, *alz = 0, *auz = 0, *cdm = 0;   // 1/thickness at centers and w levels, center heights, tridiagonal, drag per column
+  float *zlutC = 0, *zlutW = 0;                                        // height -> fractional level index (centers, w levels)
+  std::vector<double> zcH, zwH, dzcH;                                  // the vertical grid (host)
+  double dzmin = 0;
   real *cda = 0, *caz = 0;   // canopy drag: Cd*a*cover per column (1/m), and the fraction of each level inside the canopy
   bool canopy = false;       // set by the terrain when there is canopy drag
   typedef FogPatch Patch;
@@ -135,7 +152,7 @@ struct Model3D {
   FFT2Batch fft;
   // state
   double umove = 0, vmove = 0;   // grid motion over the ground (follow_domain), m/s
-  double t = 0, dt = 0, maxU = 0, maxW = 0, maxK = 0, dtLimit = 0; long nstep = 0; bool blown = false;
+  double t = 0, dt = 0, maxU = 0, maxW = 0, maxWr = 0, maxK = 0, dtLimit = 0; long nstep = 0; bool blown = false;
 
   // memory needed on the device (bytes): model arrays, output buffer, cuFFT work area
   static double deviceBytes(const Params& q) {
@@ -148,7 +165,11 @@ struct Model3D {
   void init(const Params& prm, const ModelState* rs = nullptr) {
     p = prm;
     NX = (int)p.nx; NY = (int)p.ny; NZ = (int)p.nz;
-    Lx = p.L * 1000; dx = Lx / NX; Ly = NY * dx; H = p.H * 1000; dz = H / NZ;
+    Lx = p.L * 1000; dx = Lx / NX; Ly = NY * dx; H = p.H * 1000; dz = H / NZ;   // dz: the mean spacing
+    verticalGrid(p, zwH);
+    zcH.resize(NZ); dzcH.resize(NZ);
+    for (int k = 0; k < NZ; k++) { zcH[k] = 0.5 * (zwH[k] + zwH[k + 1]); dzcH[k] = zwH[k + 1] - zwH[k]; }
+    dzmin = *std::min_element(dzcH.begin(), dzcH.end());
     nh = (long)NX * NY; n = nh * NZ; nw = nh * (NZ + 1); nq = (long)NY * (NX / 2 + 1);
     static const int orders[4] = { 5, 3, 2, 1 }; ord = orders[(int)p.adv];
     umove = p.follow_domain > 0.5 ? 0.5 * (p.usfc + p.utop) : 0; vmove = 0;
@@ -163,6 +184,8 @@ struct Model3D {
     Ub = dalloc<real>(NZ); rdc = dalloc<real>(NZ); rdw = dalloc<real>(NZ + 1); lamH = dalloc<real>(nq);
     fogz = dalloc<real>(NZ); fogev = dalloc<real>(NZ); edge = dalloc<real>(nh); fogxy = dalloc<real>(nh);
     cda = dalloc<real>(nh); caz = dalloc<real>(NZ); canopy = false;
+    idzc = dalloc<real>(NZ); idzw = dalloc<real>(NZ + 1); zcen = dalloc<real>(NZ); alz = dalloc<real>(NZ); auz = dalloc<real>(NZ); cdm = dalloc<real>(nh);
+    zlutC = dalloc<float>(1025); zlutW = dalloc<float>(1025);
     fft.init(NX, NY, NZ);
     hostSetup();
     t = 0; nstep = 0; dt = std::min(1.0, p.dtmax); blown = false;
@@ -170,6 +193,12 @@ struct Model3D {
     if (rs) loadState(*rs);
     else { project(u, v, w, 1); real* ph = phi; pfor(n, LAMBDA(long i) { ph[i] = 0; }); }
     maxima(u, v, w);
+  }
+
+  // drag coefficient of the lowest level over roughness z0 (m): (kappa / ln(z1 / z0))^2; z0 = 0: the cd setting
+  double surfaceCd(double z0) const {
+    if (z0 <= 0) return p.cd;
+    const double z1 = std::max(zcH[0], 2 * z0); const double a = 0.4 / log(z1 / z0); return a * a;
   }
 
   // ---- restart: copy the state to the host, or back ----
@@ -193,8 +222,10 @@ struct Model3D {
 
   void release() {
     real** a[] = { &u, &v, &w, &b, &tr, &u1, &v1, &w1, &b1, &tr1, &u2, &v2, &w2, &b2, &tr2, &su, &sv, &sw, &sb, &st,
-                   &uc, &vc, &wc, &K, &phi, &bf, &cpz, &Ub, &rdc, &rdw, &lamH, &fogz, &fogev, &edge, &fogxy, &cda, &caz };
+                   &uc, &vc, &wc, &K, &phi, &bf, &cpz, &Ub, &rdc, &rdw, &lamH, &fogz, &fogev, &edge, &fogxy, &cda, &caz,
+                   &idzc, &idzw, &zcen, &alz, &auz, &cdm };
     for (auto q : a) dfree(*q);
+    dfree(zlutC); dfree(zlutW);
     dfree(ft); dfree(lev); dfree(fbuf);
   }
 
@@ -207,9 +238,28 @@ struct Model3D {
       h[(long)ky * NXh + kx] = (real)(-4 / (dx * dx) * (sx * sx + sy * sy));
     }
     to_dev(lamH, h.data(), nq);
-    std::vector<double> zc(NZ), zw(NZ + 1);
-    for (int k = 0; k < NZ; k++) zc[k] = (k + 0.5) * dz;
-    for (int k = 0; k <= NZ; k++) zw[k] = k * dz;
+    const std::vector<double>& zc = zcH; const std::vector<double>& zw = zwH;
+    {   // vertical metrics: 1/thickness of each cell and of the spacing between centers (ghost spacing at the ends)
+      std::vector<real> ic(NZ), iw(NZ + 1), zz(NZ), al(NZ, 0), au(NZ, 0);
+      for (int k = 0; k < NZ; k++) { ic[k] = (real)(1 / dzcH[k]); zz[k] = (real)zc[k]; }
+      iw[0] = (real)(1 / dzcH[0]); iw[NZ] = (real)(1 / dzcH[NZ - 1]);
+      for (int k = 1; k < NZ; k++) iw[k] = (real)(1 / (zc[k] - zc[k - 1]));
+      for (int k = 0; k < NZ; k++) { if (k > 0) al[k] = ic[k] * iw[k]; if (k < NZ - 1) au[k] = ic[k] * iw[k + 1]; }   // d/dz(dphi/dz) stencil
+      to_dev(idzc, ic.data(), NZ); to_dev(idzw, iw.data(), NZ + 1); to_dev(zcen, zz.data(), NZ); to_dev(alz, al.data(), NZ); to_dev(auz, au.data(), NZ);
+      // lookup tables: height -> fractional index of centers / w levels
+      std::vector<float> lc(1025), lw(1025);
+      for (int q = 0; q <= 1024; q++) {
+        const double z = H * q / 1024.0;
+        int k = 0; while (k < NZ - 1 && zc[k + 1] <= z) k++;
+        lc[q] = (float)(z < zc[0] ? (z - zc[0]) / dzcH[0] : (k < NZ - 1 ? k + (z - zc[k]) / (zc[k + 1] - zc[k]) : NZ - 1 + (z - zc[NZ - 1]) / dzcH[NZ - 1]));
+        int kw = 0; while (kw < NZ - 1 && zw[kw + 1] <= z) kw++;
+        lw[q] = (float)(kw + (z - zw[kw]) / dzcH[kw]);
+      }
+      to_dev(zlutC, lc.data(), 1025); to_dev(zlutW, lw.data(), 1025);
+      // surface drag coefficient per column: log law with the roughness z0 at the lowest level (or cd)
+      std::vector<real> c(nh, (real)surfaceCd(p.z0));
+      to_dev(cdm, c.data(), nh);
+    }
     // base wind U(z), Rayleigh damping
     std::vector<real> ub(NZ), rc(NZ), rw(NZ + 1);
     // base wind relative to the grid (the grid moves at umove, vmove; CM1 imove)
@@ -245,7 +295,10 @@ struct Model3D {
     const double band = p.edge * std::min(Lx, Ly);
     for (int j = 0; j < NY; j++) for (int i = 0; i < NX; i++) {
       const double x = (i + 0.5) * dx, y = (j + 0.5) * dx, dd = std::min(std::min(x, Lx - x), std::min(y, Ly - y));
-      eg[(long)j * NX + i] = (real)(band > 0 && dd < band ? 0.5 * (1 + cos(VL_PI * dd / band)) : 0);
+      // smooth ramp: barely felt where the zone starts, full strength at the boundary (cos^4), so
+      // outgoing flow is absorbed gradually instead of hitting a wall and bouncing back
+      const double s = band > 0 && dd < band ? 0.5 * (1 + cos(VL_PI * dd / band)) : 0;
+      eg[(long)j * NX + i] = (real)(s * s);
     }
     to_dev(fogz, fz.data(), NZ); to_dev(edge, eg.data(), nh);
     edgeH = eg; fogxyH.assign(nh, 0);
@@ -286,24 +339,25 @@ struct Model3D {
   // Make (u,v,w) non-divergent: solve lap(phi) = div(u)/cdt, then u -= cdt grad(phi)
   void project(real* U, real* V, real* W, double cdt_) {
     const int NX_ = NX, NZ_ = NZ, pX = NX, pY = NY; const long nh_ = nh, nq_ = nq;
-    const real idx1 = (real)(1 / dx), idz1 = (real)(1 / dz), icdt = (real)(1 / cdt_), cdt = (real)cdt_;
+    const real idx1 = (real)(1 / dx), icdt = (real)(1 / cdt_), cdt = (real)cdt_;
     cplx* F = ft; real* PH = phi; real* CP = cpz; const real* LH = lamH; float* LV = lev;
+    const real *IZC = idzc, *IZW = idzw, *AL = alz, *AU = auz;
     pfor3(NX, NY, NZ, LAMBDA(int i, int j, int k, long idx) {
       const long rem = idx - k * nh_; (void)rem;
       const long r = k * nh_ + (long)j * NX_, rp = k * nh_ + (long)(wrp(j + 1, pY)) * NX_;
-      PH[idx] = ((U[r + (wrp(i + 1, pX))] - U[idx]) * idx1 + (V[rp + i] - V[idx]) * idx1 + (W[idx + nh_] - W[idx]) * idz1) * icdt;
+      PH[idx] = ((U[r + (wrp(i + 1, pX))] - U[idx]) * idx1 + (V[rp + i] - V[idx]) * idx1 + (W[idx + nh_] - W[idx]) * IZC[k]) * icdt;
     });
     fft.forward(PH, F);
-    const real a = (real)(1 / (dz * dz)), scale = (real)(1.0 / ((double)NX * NY));
+    const real scale = (real)(1.0 / ((double)NX * NY));
     pfor(nq, LAMBDA(long m) {
       if (m == 0) { for (int k = 0; k < NZ_; k++) { F[k * nq_].re = 0; F[k * nq_].im = 0; } return; }
       const real lam = LH[m];
       real dr = 0, di = 0;
-      for (int k = 0; k < NZ_; k++) {   // Thomas algorithm, forward sweep (in place)
-        const real bk = (k == 0 || k == NZ_ - 1 ? -a : -2 * a) + lam;
+      for (int k = 0; k < NZ_; k++) {   // Thomas algorithm, forward sweep (in place); lower AL, upper AU
+        const real bk = -(AL[k] + AU[k]) + lam;
         const real fr = F[k * nq_ + m].re * scale, fi = F[k * nq_ + m].im * scale;
-        if (k == 0) { CP[m] = a / bk; dr = fr / bk; di = fi / bk; }
-        else { const real mm = bk - a * CP[(k - 1) * nq_ + m]; CP[k * nq_ + m] = a / mm; dr = (fr - a * dr) / mm; di = (fi - a * di) / mm; }
+        if (k == 0) { CP[m] = AU[0] / bk; dr = fr / bk; di = fi / bk; }
+        else { const real mm = bk - AL[k] * CP[(k - 1) * nq_ + m]; CP[k * nq_ + m] = AU[k] / mm; dr = (fr - AL[k] * dr) / mm; di = (fi - AL[k] * di) / mm; }
         F[k * nq_ + m].re = dr; F[k * nq_ + m].im = di;
       }
       for (int k = NZ_ - 2; k >= 0; k--) {
@@ -318,7 +372,7 @@ struct Model3D {
       const real ph = PH[idx];
       U[idx] -= cdt * (ph - PH[r + (wrp(i - 1, pX))]) * idx1;
       V[idx] -= cdt * (ph - PH[rm + i]) * idx1;
-      if (k > 0) W[idx] -= cdt * (ph - PH[idx - nh_]) * idz1;
+      if (k > 0) W[idx] -= cdt * (ph - PH[idx - nh_]) * IZW[k];
     });
     if (NZ > 1) {   // remove any level-mean w (the m = 0 mode is not touched by the solve)
       level_sum(NZ - 1, nh, LAMBDA(int k, long q) { return W[(k + 1) * nh_ + q]; }, LV);
@@ -341,6 +395,8 @@ struct Model3D {
   void maxima(const real* U, const real* V, const real* W) {
     maxU = reduce(n, RMAX, LAMBDA(long i) { const float a = fmaxf(fabsf((float)U[i]), fabsf((float)V[i])); return a == a ? a : 1e30f; });
     maxW = reduce(n, RMAX, LAMBDA(long i) { const float a = fabsf((float)W[i]); return a == a ? a : 1e30f; });
+    const real* IZW = idzw; const long nh_ = nh;   // vertical CFL: |w| / spacing, level by level
+    maxWr = reduce(nw, RMAX, LAMBDA(long i) { const float a = fabsf((float)W[i]) * (float)IZW[i / nh_]; return a == a ? a : 1e30f; });
   }
 
   void computeK(const real* B) {
@@ -348,14 +404,14 @@ struct Model3D {
     real* KK = K;
     if (p.sgs < 0.5) { pfor(n, LAMBDA(long i) { KK[i] = kc; }); maxK = p.kconst; return; }
     const int NX_ = NX, NZ_ = NZ, pX = NX, pY = NY; const long nh_ = nh;
-    const real dx_ = (real)dx, dz_ = (real)dz;
-    const real L2 = (real)pow(p.cs * cbrt(dx * dx * dz), 2), Pr = (real)p.pr, n2 = (real)p.n2;
-    const real Kcap = (real)(0.15 * std::min(dx * dx, dz * dz) / 0.02);
-    const real* UC = uc; const real* VC = vc; const real* WC = wc;
+    const real dx_ = (real)dx, cs2 = (real)(p.cs * p.cs), Pr = (real)p.pr, n2 = (real)p.n2;
+    const real* UC = uc; const real* VC = vc; const real* WC = wc; const real *ZC = zcen, *IZC = idzc;
     pfor3(NX, NY, NZ, LAMBDA(int i, int j, int k, long idx) {
       const long rem = idx - k * nh_; (void)rem;
       const long ku = k < NZ_ - 1 ? nh_ : 0, kd = k > 0 ? nh_ : 0;
-      real dzz = (real)((ku + kd) / nh_) * dz_; if (dzz == 0) dzz = dz_;
+      real dzz = ZC[k + (ku ? 1 : 0)] - ZC[k - (kd ? 1 : 0)]; if (dzz == 0) dzz = 1 / IZC[k];
+      const real dzk = 1 / IZC[k], L2 = cs2 * (real)cbrt((double)(dx_ * dx_ * dzk)) * (real)cbrt((double)(dx_ * dx_ * dzk));
+      const real Kcap = R(7.5) * (dx_ < dzk ? dx_ * dx_ : dzk * dzk);   // 0.15 min(dx, dz)^2 / 0.02
       const long r = k * nh_ + (long)j * NX_, rp = k * nh_ + (long)(wrp(j + 1, pY)) * NX_, rm = k * nh_ + (long)(wrp(j - 1, pY)) * NX_;
       const long e = r + (wrp(i + 1, pX)), wv = r + (wrp(i - 1, pX)), nn = rp + i, s = rm + i;
       const real ux = (UC[e] - UC[wv]) / (2 * dx_), uy = (UC[nn] - UC[s]) / (2 * dx_), uz = (UC[idx + ku] - UC[idx - kd]) / dzz;
@@ -381,14 +437,15 @@ struct Model3D {
     const real c = (real)c_; const bool clampF = clampFog;
     const real *U0 = u, *V0 = v, *W0 = w, *B0 = b, *TR0 = tr;
     const int NX_ = NX, NZ_ = NZ, pX = NX, pY = NY; const long nh_ = nh;
-    const int o = ord; const real f = (real)p.fcor, N2 = (real)p.n2, iPr = (real)(1 / p.pr), cd = (real)p.cd;
+    const int o = ord; const real f = (real)p.fcor, N2 = (real)p.n2, iPr = (real)(1 / p.pr);
+    const real *IZC = idzc, *IZW = idzw, *CDM = cdm;
     const real k6 = dt_ > 0 ? (real)(p.kdiff6 / dt_) : R(0);
     const bool semi = p.bbc > 1.5; const real gs = (p.bbc > 0.5 && p.bbc < 1.5) ? R(-1) : R(1);
     // grid motion: the ground moves at (-um, -vm) relative to the grid; vb is the background v on the grid
     const real um = (real)umove, vm = (real)vmove, vb = (real)(-vmove);
-    const real idx2 = (real)(1 / (dx * dx)), idz2 = (real)(1 / (dz * dz)), idx1 = (real)(1 / dx), idz1 = (real)(1 / dz);
+    const real idx2 = (real)(1 / (dx * dx)), idx1 = (real)(1 / dx);
     const real *KK = K, *BF = bf, *UB = Ub, *RDC = rdc, *RDW = rdw, *FZ = fogz, *FE = fogev, *EG = edge, *FXY = fogxy;
-    const real itau = (real)(1 / p.fog_time), iedge = R(1.0 / 20), iburn = p.fog_mode > 0.5 ? (real)(1 / p.fog_patch_life) : R(0);
+    const real itau = (real)(1 / p.fog_time), iedge = (real)(dt_ > 0 ? std::min(1.0 / 8, 0.5 / dt_) : 1.0 / 8), iburn = p.fog_mode > 0.5 ? (real)(1 / p.fog_patch_life) : R(0);
     real *SU = su, *SV = sv, *SW = sw, *SB = sb, *ST = st;
     const real *CDA = canopy ? cda : nullptr, *CAZ = caz;
     const real rlim = dt_ > 0 ? (real)(0.8 / dt_) : R(1e30);   // canopy drag can't more than stop the wind in a step
@@ -402,13 +459,14 @@ struct Model3D {
       const real uu = U[idx];
       const real vu = R(0.25) * (V[r + iw] + V[idx] + V[rp + iw] + V[rp + i]);
       const real wu = R(0.25) * (W[r + iw] + W[idx] + W[r + iw + nh_] + W[idx + nh_]);
-      real adv = (uu * dXf(U + r, i, pX, uu, o) + vu * dYf(U + pl, j, i, NX_, pY, vu, o)) * idx1 + wu * zDeriv(U, idx, nh_, k, NZ_ - 1, wu, o) * idz1;
+      const real izc = IZC[k], izu = IZW[k + 1], izd = IZW[k];   // stretched levels: metric at this level, spacing above / below
+      real adv = (uu * dXf(U + r, i, pX, uu, o) + vu * dYf(U + pl, j, i, NX_, pY, vu, o)) * idx1 + wu * zDeriv(U, idx, nh_, k, NZ_ - 1, wu, o) * izc;
       if (slow) {
         const real uUp = k < NZ_ - 1 ? U[idx + nh_] : uu, uDn = k > 0 ? U[idx - nh_] : gs * (uu + um) - um;   // no-slip: ground-relative u = 0
         const real Ku = R(0.5) * (KK[idx] + KK[r + iw]);
-        real s = Ku * (lapHf(U + pl, j, i, NX_, pX, pY, idx2) + (uUp - 2 * uu + uDn) * idz2) - rdk * (uu - Ubk);
+        real s = Ku * (lapHf(U + pl, j, i, NX_, pX, pY, idx2) + ((uUp - uu) * izu - (uu - uDn) * izd) * izc) - rdk * (uu - Ubk);
         if (k6 != 0) s += k6 * (h6f(U + pl, j, i, NX_, pX, pY) + hyperZ(U, idx, nh_, k, NZ_ - 1));
-        if (semi && k == 0) { const real ug = uu + um, vg = vu + vm; s -= cd * std::sqrt(ug * ug + vg * vg) * ug * idz1; }   // drag on ground-relative wind
+        if (semi && k == 0) { const real ug = uu + um, vg = vu + vm; s -= R(0.5) * (CDM[rem] + CDM[(long)j * NX_ + iw]) * std::sqrt(ug * ug + vg * vg) * ug * izc; }   // drag on ground-relative wind
         s -= EG[rem] * (uu - Ubk) * iedge;   // open sides: relax to the background state
         if (CDA && CAZ[k] > 0) {   // canopy drag on the ground-relative wind, -Cd a |U| U
           const real ug = uu + um, vg = vu + vm, cdk = R(0.5) * (CDA[rem] + CDA[(long)j * NX_ + iw]) * CAZ[k];
@@ -421,13 +479,13 @@ struct Model3D {
       const real vv = V[idx];
       const real uv = R(0.25) * (U[rm + i] + U[rm + ie] + U[idx] + U[r + ie]);
       const real wv = R(0.25) * (W[rm + i] + W[idx] + W[rm + i + nh_] + W[idx + nh_]);
-      adv = (uv * dXf(V + r, i, pX, uv, o) + vv * dYf(V + pl, j, i, NX_, pY, vv, o)) * idx1 + wv * zDeriv(V, idx, nh_, k, NZ_ - 1, wv, o) * idz1;
+      adv = (uv * dXf(V + r, i, pX, uv, o) + vv * dYf(V + pl, j, i, NX_, pY, vv, o)) * idx1 + wv * zDeriv(V, idx, nh_, k, NZ_ - 1, wv, o) * izc;
       if (slow) {
         const real vUp = k < NZ_ - 1 ? V[idx + nh_] : vv, vDn = k > 0 ? V[idx - nh_] : gs * (vv + vm) - vm;
         const real Kv = R(0.5) * (KK[idx] + KK[rm + i]);
-        real s = Kv * (lapHf(V + pl, j, i, NX_, pX, pY, idx2) + (vUp - 2 * vv + vDn) * idz2) - rdk * (vv - vb);
+        real s = Kv * (lapHf(V + pl, j, i, NX_, pX, pY, idx2) + ((vUp - vv) * izu - (vv - vDn) * izd) * izc) - rdk * (vv - vb);
         if (k6 != 0) s += k6 * (h6f(V + pl, j, i, NX_, pX, pY) + hyperZ(V, idx, nh_, k, NZ_ - 1));
-        if (semi && k == 0) { const real ug = uv + um, vg = vv + vm; s -= cd * std::sqrt(ug * ug + vg * vg) * vg * idz1; }
+        if (semi && k == 0) { const real ug = uv + um, vg = vv + vm; s -= R(0.5) * (CDM[rem] + CDM[(long)(wrp(j - 1, pY)) * NX_ + i]) * std::sqrt(ug * ug + vg * vg) * vg * izc; }
         s -= EG[rem] * (vv - vb) * iedge;
         if (CDA && CAZ[k] > 0) {
           const real ug = uv + um, vg = vv + vm, cdk = R(0.5) * (CDA[rem] + CDA[(long)(wrp(j - 1, pY)) * NX_ + i]) * CAZ[k];
@@ -440,11 +498,11 @@ struct Model3D {
       const real ua = R(0.5) * (uu + U[r + ie]), va = R(0.5) * (vv + V[rp + i]), wa = R(0.5) * (W[idx] + W[idx + nh_]);   // cell-center winds
       for (int sc = 0; sc < 2; sc++) {
         const real* q = sc == 0 ? B : TR; const real q0 = q[idx];
-        const real a2 = (ua * dXf(q + r, i, pX, ua, o) + va * dYf(q + pl, j, i, NX_, pY, va, o)) * idx1 + wa * zDeriv(q, idx, nh_, k, NZ_ - 1, wa, o) * idz1;
+        const real a2 = (ua * dXf(q + r, i, pX, ua, o) + va * dYf(q + pl, j, i, NX_, pY, va, o)) * idx1 + wa * zDeriv(q, idx, nh_, k, NZ_ - 1, wa, o) * izc;
         real* sa = sc == 0 ? SB : ST;
         if (slow) {
           const real qUp = k < NZ_ - 1 ? q[idx + nh_] : q0, qDn = k > 0 ? q[idx - nh_] : q0;
-          real ss = KK[idx] * iPr * (lapHf(q + pl, j, i, NX_, pX, pY, idx2) + (qUp - 2 * q0 + qDn) * idz2);
+          real ss = KK[idx] * iPr * (lapHf(q + pl, j, i, NX_, pX, pY, idx2) + ((qUp - q0) * izu - (q0 - qDn) * izd) * izc);
           if (k6 != 0) ss += k6 * (h6f(q + pl, j, i, NX_, pX, pY) + hyperZ(q, idx, nh_, k, NZ_ - 1));
           if (sc == 0) ss -= (rdk + EG[rem] * iedge) * q0;
           else { const real e = EG[rem]; ss += FZ[k] * FXY[rem] * (1 - q0) * itau - (e * iedge + FE[k] + iburn) * q0; }   // fog forming, edge removal, evaporation aloft, burn-off
@@ -462,10 +520,10 @@ struct Model3D {
       const int ie = wrp(i + 1, pX); const real ww = W[idx];
       const real uw = R(0.25) * (U[rd + i] + U[rd + ie] + U[idx] + U[r + ie]);
       const real vw = R(0.25) * (V[rd + i] + V[rpd + i] + V[idx] + V[rpu + i]);
-      const real adv = (uw * dXf(W + r, i, pX, uw, o) + vw * dYf(W + pl, j, i, NX_, pY, vw, o)) * idx1 + ww * zDeriv(W, idx, nh_, k, NZ_, ww, o) * idz1;
+      const real adv = (uw * dXf(W + r, i, pX, uw, o) + vw * dYf(W + pl, j, i, NX_, pY, vw, o)) * idx1 + ww * zDeriv(W, idx, nh_, k, NZ_, ww, o) * IZW[k];
       if (slow) {
         const real Kw = R(0.5) * (KK[idx] + KK[idx - nh_]);
-        real s = Kw * (lapHf(W + pl, j, i, NX_, pX, pY, idx2) + (W[idx + nh_] - 2 * ww + W[idx - nh_]) * idz2) - RDW[k] * ww;
+        real s = Kw * (lapHf(W + pl, j, i, NX_, pX, pY, idx2) + ((W[idx + nh_] - ww) * IZC[k] - (ww - W[idx - nh_]) * IZC[k - 1]) * IZW[k]) - RDW[k] * ww;
         if (k6 != 0) s += k6 * (h6f(W + pl, j, i, NX_, pX, pY) + hyperZ(W, idx, nh_, k, NZ_));
         s -= EG[rem] * ww * iedge;
         SW[idx] = s;
@@ -475,10 +533,10 @@ struct Model3D {
   }
 
   double computeDt() const {
-    const double dmin = std::min(dx, dz);
+    const double dmin = std::min(dx, dzmin);
     double d = p.dtmax;
     if (maxU > 0) d = std::min(d, p.cfl * dx / maxU);
-    if (maxW > 0) d = std::min(d, p.cfl * dz / maxW);
+    if (maxWr > 0) d = std::min(d, p.cfl / maxWr);   // |w| / dz, level by level
     if (maxK > 0) d = std::min(d, 0.15 * dmin * dmin / maxK);
     if (p.n2 > 0) d = std::min(d, 1 / sqrt(p.n2));
     if (dtLimit > 0) d = std::min(d, dtLimit);

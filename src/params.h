@@ -19,11 +19,11 @@
 struct Params {
   std::string preset = "tornado";
   // grid & domain
-  double nx = 128, ny = 128, nz = 64, L = 3, H = 2, timax = 20;
+  double nx = 128, ny = 128, nz = 64, L = 3, H = 2, dz_bot = 0, timax = 20;
   // numerics
   double adv = 0, cfl = 0.8, dtmax = 3, kdiff6 = 0.04;
   // turbulence & surface
-  double sgs = 0, kconst = 10, cs = 0.18, pr = 1, bbc = 2, cd = 0.01;
+  double sgs = 0, kconst = 10, cs = 0.18, pr = 1, bbc = 2, cd = 0.01, z0 = 0.03;
   // environment
   double fcor = 0.006, n2 = 0, usfc = 0, utop = 0, follow_domain = 0, irdamp = 0, zd = 1.6, rdalpha = 0.003;
   // updraft forcing
@@ -33,12 +33,12 @@ struct Params {
   // warm bubble & noise
   double bub_dt = 0, bub_rh = 1, bub_rv = 1, bub_zc = 1, pert = 0.3, seed = 1;
   // ground fog
-  double edge = 0.12;
+  double edge = 0.1;
   double fog_mode = 1, fog_patches = 8, fog_patch_size = 0.2, fog_patch_life = 180;
   double fog_depth = 0.03, fog_time = 60, fog_top = 1.2;
   // terrain
   double ground = 0, trees = 1, tree_layout = 0, tree_cover = 0.5, tree_patch_size = 0.4, tree_height = 18;
-  double tree_break = 12, tree_drag = 0.04, tree_debris = 40;
+  double tree_break = 20, tree_gusts = 1, tree_drag = 0.04, tree_debris = 40;
   // output
   double tapfrq = 30, rstfrq = 0, movie = 1, movie_frq = 2, movie_zeta = 1;
   std::string movies = "all";   // which movies to make (movieList(); "all" = every one)
@@ -59,8 +59,9 @@ inline const std::vector<ParamDef>& paramDefs() {
     { "ny", "Grid & domain", "Grid points in y", "ny", "", P_INT, &Params::ny, 8, 2048, {} },
     { "nz", "Grid & domain", "Grid points in height", "nz", "", P_INT, &Params::nz, 4, 1024, {} },
     { "L", "Grid & domain", "Domain width in x (dy = dx, so y width = L*ny/nx)", "nx*dx", "km", P_REAL, &Params::L, 0.1, 500, {} },
-    { "edge", "Grid & domain", "Open sides: width of the edge zone where everything leaving is removed (fraction of domain width; 0 = wrap around)", "", "", P_REAL, &Params::edge, 0, 0.45, {} },
+    { "edge", "Grid & domain", "Open sides: width of the edge zone where the storm's flow fades out as it leaves (fraction of domain width; 0 = wrap around)", "", "", P_REAL, &Params::edge, 0, 0.45, {} },
     { "H", "Grid & domain", "Domain depth", "nz*dz", "km", P_REAL, &Params::H, 0.1, 50, {} },
+    { "dz_bot", "Grid & domain", "Lowest level thickness; levels grow to the top (0 = auto: 0.4 x H/nz; H/nz = even)", "str_bot", "m", P_REAL, &Params::dz_bot, 0, 10000, {} },
     { "timax", "Grid & domain", "Run length", "timax", "min", P_REAL, &Params::timax, 0.01, 100000, {} },
 
     { "adv", "Numerics", "Advection scheme", "hadvordrs/vadvordrs", "", P_CHOICE, &Params::adv, 0, 3,
@@ -76,7 +77,8 @@ inline const std::vector<ParamDef>& paramDefs() {
     { "pr", "Turbulence & surface", "Turbulent Prandtl number", "Pr", "", P_REAL, &Params::pr, 0.1, 10, {} },
     { "bbc", "Turbulence & surface", "Lower boundary", "bbc", "", P_CHOICE, &Params::bbc, 0, 2,
       { { "free", "Free-slip (CM1 bbc=1)" }, { "noslip", "No-slip (CM1 bbc=2)" }, { "semi", "Semi-slip with surface drag (CM1 bbc=3)" } } },
-    { "cd", "Turbulence & surface", "Surface drag coefficient (semi-slip)", "cnstcd", "", P_REAL, &Params::cd, 0, 0.5, {} },
+    { "z0", "Turbulence & surface", "Ground roughness length for the surface drag (semi-slip; log law). 0 = use cd", "z0", "m", P_REAL, &Params::z0, 0, 5, {} },
+    { "cd", "Turbulence & surface", "Surface drag coefficient when z0 = 0 (semi-slip)", "cnstcd", "", P_REAL, &Params::cd, 0, 0.5, {} },
 
     { "fcor", "Environment", "Background rotation f = 2*Omega", "fcor", "1/s", P_REAL, &Params::fcor, 0, 1, {} },
     { "n2", "Environment", "Static stability N^2", "isnd", "1/s2", P_REAL, &Params::n2, 0, 0.01, {} },
@@ -126,7 +128,9 @@ inline const std::vector<ParamDef>& paramDefs() {
     { "tree_cover", "Terrain", "Fraction of the ground covered by forest (patches)", "", "", P_REAL, &Params::tree_cover, 0.02, 1, {} },
     { "tree_patch_size", "Terrain", "Typical size of a forest patch (patches)", "", "km", P_REAL, &Params::tree_patch_size, 0.05, 50, {} },
     { "tree_height", "Terrain", "Typical tree height", "", "m", P_REAL, &Params::tree_height, 3, 60, {} },
-    { "tree_break", "Terrain", "Wind that breaks a typical tree (each tree +-25%)", "", "m/s", P_REAL, &Params::tree_break, 1, 200, {} },
+    { "tree_break", "Terrain", "Wind at the tree top that breaks a typical tree (each tree +-25%)", "", "m/s", P_REAL, &Params::tree_break, 1, 200, {} },
+    { "tree_gusts", "Terrain", "Trees also break on random gusts (up to ~1.8 x the wind), not only on the steady wind", "", "", P_CHOICE, &Params::tree_gusts, 0, 1,
+      { { "off", "Steady wind only" }, { "on", "Gusts" } } },
     { "tree_drag", "Terrain", "Canopy drag on the wind, Cd x leaf area density (0 = none)", "", "1/m", P_REAL, &Params::tree_drag, 0, 1, {} },
     { "tree_debris", "Terrain", "Debris pieces thrown up by each broken tree (0 = none)", "", "", P_INT, &Params::tree_debris, 0, 200, {} },
 
@@ -163,9 +167,9 @@ inline bool applyPreset(Params& p, const std::string& name) {
   } else if (name == "multivortex") {
     b.fcor = 0.03; b.fB = 0.8; b.frad = 0.7; b.kconst = 4; b.pert = 1; b.timax = 15; b.tapfrq = 20;
   } else if (name == "translate") {
-    b.forcing = 0; b.fcor = 0; b.vtype = 2; b.vmax = 40; b.rmax = 0.3; b.L = 4; b.usfc = 8; b.utop = 8; b.follow_domain = 1; b.cd = 0.02; b.timax = 10; b.tapfrq = 15; b.tree_break = 24;
+    b.forcing = 0; b.fcor = 0; b.vtype = 2; b.vmax = 40; b.rmax = 0.3; b.L = 4; b.usfc = 8; b.utop = 8; b.follow_domain = 1; b.cd = 0.02; b.z0 = 0.1; b.timax = 10; b.tapfrq = 15; b.tree_break = 38;
   } else if (name == "spindown") {
-    b.forcing = 0; b.fcor = 0; b.vtype = 2; b.vmax = 40; b.rmax = 0.3; b.L = 4; b.cd = 0.02; b.timax = 10; b.tapfrq = 15; b.tree_break = 24;
+    b.forcing = 0; b.fcor = 0; b.vtype = 2; b.vmax = 40; b.rmax = 0.3; b.L = 4; b.cd = 0.02; b.z0 = 0.1; b.timax = 10; b.tapfrq = 15; b.tree_break = 38;
   } else if (name == "thermal") {
     b.forcing = 0; b.fcor = 0.005; b.L = 8; b.H = 8; b.fog_top = 6; b.bub_dt = 4; b.bub_rh = 2; b.bub_rv = 1; b.bub_zc = 1.2; b.bbc = 0; b.sgs = 1;
     b.kconst = 5; b.irdamp = 1; b.zd = 6.5; b.dtmax = 5; b.timax = 20;
@@ -204,7 +208,7 @@ inline std::string setParam(Params& p, const ParamDef& d, std::string val) {
 struct GridInfo { long cells; double dx, dz, ly, gpuMB; };
 inline GridInfo gridInfo(const Params& p) {
   GridInfo g; g.cells = (long)p.nx * (long)p.ny * (long)p.nz;
-  g.dx = p.L * 1000 / p.nx; g.dz = p.H * 1000 / p.nz; g.ly = p.L * p.ny / p.nx;
+  g.dx = p.L * 1000 / p.nx; g.dz = p.dz_bot > 0 ? p.dz_bot : 0.4 * p.H * 1000 / p.nz; g.ly = p.L * p.ny / p.nx;   // dz: the lowest level
   g.gpuMB = g.cells * 160.0 / 1e6;   // ~40 single-precision 3D arrays incl. one output buffer
   return g;
 }

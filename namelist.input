@@ -11,8 +11,9 @@
   ny           = 300,           ! Grid points in y  (CM1: ny)
   nz           = 100,           ! Grid points in height  (CM1: nz)
   L            = 4,             ! Domain width in x (dy = dx, so y width = L*ny/nx) [km]  (CM1: nx*dx)
-  edge         = 0.12,          ! Open sides: width of the edge zone where everything leaving is removed (fraction of domain width; 0 = wrap around)
+  edge         = 0.12,          ! Open sides: width of the edge zone where the storm's flow fades out as it leaves (fraction of domain width; 0 = wrap around)
   H            = 2,             ! Domain depth [km]  (CM1: nz*dz)
+  dz_bot       = 0,             ! Lowest level thickness; levels grow to the top (0 = auto: 0.4 x H/nz; H/nz = even) [m]  (CM1: str_bot)
   timax        = 60,            ! Run length [min]  (CM1: timax)
 
  ! ---- Numerics ----
@@ -27,7 +28,8 @@
   cs           = 0.18,          ! Smagorinsky constant  (CM1: c_s)
   pr           = 1,             ! Turbulent Prandtl number  (CM1: Pr)
   bbc          = 'semi',        ! Lower boundary: free noslip semi  (CM1: bbc)
-  cd           = 0.02,          ! Surface drag coefficient (semi-slip)  (CM1: cnstcd)
+  z0           = 0.03,          ! Ground roughness length for the surface drag (semi-slip; log law). 0 = use cd [m]  (CM1: z0)
+  cd           = 0.02,          ! Surface drag coefficient when z0 = 0 (semi-slip)  (CM1: cnstcd)
 
  ! ---- Environment ----
   fcor         = 0,             ! Background rotation f = 2*Omega [1/s]  (CM1: fcor)
@@ -75,7 +77,8 @@
   tree_cover   = 0.5,           ! Fraction of the ground covered by forest (patches)
   tree_patch_size = 0.4,           ! Typical size of a forest patch (patches) [km]
   tree_height  = 18,            ! Typical tree height [m]
-  tree_break   = 12,            ! Wind that breaks a typical tree (each tree +-25%) [m/s]
+  tree_break   = 12,            ! Wind at the tree top that breaks a typical tree (each tree +-25%) [m/s]
+  tree_gusts   = 'on',          ! Trees also break on random gusts (up to ~1.8 x the wind), not only on the steady wind: off on
   tree_drag    = 0.04,          ! Canopy drag on the wind, Cd x leaf area density (0 = none) [1/m]
   tree_debris  = 40,            ! Debris pieces thrown up by each broken tree (0 = none)
 

@@ -191,3 +191,11 @@ HD inline unsigned atomic_add_u(unsigned* p, unsigned v) {
   return __atomic_fetch_add(p, v, __ATOMIC_RELAXED);
 #endif
 }
+
+// fractional index of height z on a level set (centers or w levels) from a lookup table over [0, H]
+HD inline float zIndex(const float* lut, float z, float H) {
+  float q = z / H * 1024.f; q = q < 0 ? 0 : (q > 1024.f ? 1024.f : q);
+  const int i = q >= 1024.f ? 1023 : (int)q; const float a = q - i;
+  return lut[i] + a * (lut[i + 1] - lut[i]);
+}
+
