@@ -47,6 +47,18 @@ template <class F> void pfor(long n, F f) {
   k_pfor<<<(unsigned)g, B>>>(n, f);
   CUDA_CHECK(cudaGetLastError());
 }
+// pfor for a big kernel (the movie's surface pass: trees, buildings, ground): at most 64 registers per
+// thread (__launch_bounds__(256, 4)), so 4x more threads run at once; spilling a little is much faster
+// than leaving most of the GPU idle (it ran at 255 registers, 1.7x slower)
+template <class F> __global__ void __launch_bounds__(256, 4) k_pfor_big(long n, F f) {
+  for (long i = blockIdx.x * (long)blockDim.x + threadIdx.x; i < n; i += (long)blockDim.x * gridDim.x) f(i);
+}
+template <class F> void pfor_big(long n, F f) {
+  if (n <= 0) return;
+  const int B = 256; long g = (n + B - 1) / B; if (g > 262144) g = 262144;
+  k_pfor_big<<<(unsigned)g, B>>>(n, f);
+  CUDA_CHECK(cudaGetLastError());
+}
 template <class F> __global__ void k_pfor3(int nx, int ny, int nz, F f) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x, j = blockIdx.y * blockDim.y + threadIdx.y;
   if (i >= nx || j >= ny) return;
@@ -68,6 +80,10 @@ template <class F> void pfor3(int nx, int ny, int nz, F f) {
 #endif
 template <class F> void pfor(long n, F f) {
   #pragma omp parallel for schedule(static)
+  for (long i = 0; i < n; i++) f(i);
+}
+template <class F> void pfor_big(long n, F f) {
+  #pragma omp parallel for schedule(dynamic, 256)
   for (long i = 0; i < n; i++) f(i);
 }
 template <class F> void pfor3(int nx, int ny, int nz, F f) {

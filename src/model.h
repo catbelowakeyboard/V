@@ -91,20 +91,57 @@ struct Mulberry32 {
   }
 };
 
-// Vortex center on a periodic grid: wrap-aware mean position of the points with
-// vorticity above 30% of the maximum, weighted by vorticity.
-inline void vortexCenter(const float* z, int nx, int ny, double dx, double& cx, double& cy) {
-  float zmax = -1e30f; for (long k = 0; k < (long)nx * ny; k++) if (z[k] > zmax) zmax = z[k];
-  if (!(zmax > 0)) { cx = cy = std::nan(""); return; }   // no cyclonic vorticity yet: no center
-  const double thr = 0.3 * zmax, wx = 2 * VL_PI / nx, wy = 2 * VL_PI / ny;
-  double sxs = 0, sxc = 0, sys = 0, syc = 0;
-  for (int j = 0; j < ny; j++) for (int i = 0; i < nx; i++) {
-    const double q = z[(long)j * nx + i]; if (q <= thr) continue;
-    sxs += q * sin(wx * i); sxc += q * cos(wx * i); sys += q * sin(wy * j); syc += q * cos(wy * j);
+// Vortex tracker (host side): finds the strongest compact vortex in a field of low-level vertical
+// vorticity (cyclonic positive) and follows it from one call to the next.
+//  1. the vorticity smoothed over ~100 m, so one noisy cell does not count as a vortex;
+//  2. the strongest smoothed peak within 800 m of the last center, unless one elsewhere is more than
+//     twice as strong (then the old vortex has died or a stronger one took over);
+//  3. the center: vorticity-weighted mean position, only within ~250 m of that peak, of the points above
+//     30% of the peak, so other vortices and vorticity along the gust fronts do not pull it away.
+// The grid is periodic, so all distances wrap around.
+struct VortexTracker {
+  double cx = std::nan(""), cy = std::nan("");   // the last center on the grid (m), or NaN
+  void reset() { cx = cy = std::nan(""); }
+  // z: nx * ny values; zmin: the weakest smoothed vorticity that counts as a vortex (1/s). False: none
+  // (cx, cy keep the last center).
+  bool update(const float* z, int nx, int ny, double dx, double zmin) {
+    const int r = std::max(1, std::min(4, (int)lround(50 / dx)));   // box half-width: ~100 m across
+    auto wrap = [](int i, int n) { return ((i % n) + n) % n; };
+    std::vector<float> rows((size_t)nx * ny), sm((size_t)nx * ny);   // box mean: along x, then along y
+    for (int j = 0; j < ny; j++) for (int i = 0; i < nx; i++) {
+      float a = 0; for (int o = -r; o <= r; o++) a += z[(long)j * nx + wrap(i + o, nx)]; rows[(long)j * nx + i] = a;
+    }
+    const float inv = 1.f / ((2 * r + 1) * (2 * r + 1));
+    for (int j = 0; j < ny; j++) for (int i = 0; i < nx; i++) {
+      float a = 0; for (int o = -r; o <= r; o++) a += rows[(long)wrap(j + o, ny) * nx + i]; sm[(long)j * nx + i] = a * inv;
+    }
+    const bool have = cx == cx && cy == cy;
+    const double ci0 = have ? cx / dx - 0.5 : 0, cj0 = have ? cy / dx - 0.5 : 0, Rs = 800 / dx;
+    long gq = 0, lq = -1;
+    for (long q = 0; q < (long)nx * ny; q++) {
+      if (sm[q] > sm[gq]) gq = q;
+      if (have) {
+        double di = fabs((q % nx) - ci0), dj = fabs((q / nx) - cj0); di = std::min(di, nx - di); dj = std::min(dj, ny - dj);
+        if (di * di + dj * dj <= Rs * Rs && (lq < 0 || sm[q] > sm[lq])) lq = q;
+      }
+    }
+    const long pq = (lq >= 0 && sm[lq] >= 0.5f * sm[gq]) ? lq : gq;
+    if (!(sm[pq] > zmin)) return false;
+    // the center: around the peak only
+    const int pi = (int)(pq % nx), pj = (int)(pq / nx), rc = std::max(2, (int)lround(250 / dx));
+    float zp = 0;
+    for (int b = -r; b <= r; b++) for (int a = -r; a <= r; a++) zp = std::max(zp, z[(long)wrap(pj + b, ny) * nx + wrap(pi + a, nx)]);
+    const double thr = 0.3 * zp; double sw = 0, si = 0, sj = 0;
+    for (int b = -rc; b <= rc; b++) for (int a = -rc; a <= rc; a++) {
+      if (a * a + b * b > rc * rc) continue;
+      const double w = z[(long)wrap(pj + b, ny) * nx + wrap(pi + a, nx)] - thr; if (w <= 0) continue;
+      sw += w; si += w * a; sj += w * b;
+    }
+    const double fi = pi + (sw > 0 ? si / sw : 0), fj = pj + (sw > 0 ? sj / sw : 0);
+    cx = (fmod(fi + nx, nx) + 0.5) * dx; cy = (fmod(fj + ny, ny) + 0.5) * dx;
+    return true;
   }
-  const double ci = fmod(atan2(sxs, sxc) / wx + nx, nx), cj = fmod(atan2(sys, syc) / wy + ny, ny);
-  cx = (ci + 0.5) * dx; cy = (cj + 0.5) * dx;
-}
+};
 
 // a fog patch (host side): grows, lives and fades at its own place; (x, y) is its position at time tref
 struct FogPatch { double x, y, r, t0, life, tref; };
@@ -149,6 +186,7 @@ struct Model3D {
   real *cdb = 0, *cbh = 0;   // buildings: Cd * frontal area density per column (1/m), and their mean height (m)
   bool bldg = false;         // set by the terrain when there are buildings
   typedef FogPatch Patch;
+  VortexTracker vtrack;   // the vortex center for the time series
   std::vector<Patch> patches; std::vector<real> edgeH, fogxyH; Mulberry32 prng{ 1 }; double fogUpdated = -1e30;
   cplx* ft = 0; float* lev = 0; float* fbuf = 0;
   FFT2Batch fft;
@@ -666,8 +704,8 @@ struct Model3D {
     d.wmin = reduce(n, RMIN, LAMBDA(long i) { return Wf[i]; });
     d.ke = reduce(n, RSUM, LAMBDA(long i) { return 0.5 * ((double)S[i] * S[i] + (double)Wf[i] * Wf[i]); }) / n;
     std::vector<float> z0(nh); to_host(z0.data(), fbuf, nh);
-    vortexCenter(z0.data(), NX, NY, dx, d.cx, d.cy);
-    d.cx += umove * t; d.cy += vmove * t;   // position over the ground
+    vtrack.update(z0.data(), NX, NY, dx, 0.02);   // keeps the last center when there is no vortex
+    d.cx = vtrack.cx + umove * t; d.cy = vtrack.cy + vmove * t;   // position over the ground
     return d;
   }
 };

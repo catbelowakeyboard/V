@@ -212,7 +212,7 @@ Each run gets its own folder inside `output` (or the `--out` folder), named
   `param_*` attribute.
 - `..._visit.py`: a VisIt script that shows the fog as a volume render on a dark sky.
 - `..._open_in_visit.bat` (Windows): double-click it to open the run in VisIt with that script.
-- `..._timeseries.csv`: max wind, max vorticity, min pressure, etc. over time.
+- `..._timeseries.csv`: max wind, max vorticity, min pressure, etc. over time, and the vortex center (`center_x_km`, `center_y_km`: the strongest compact vortex near the ground, followed from row to row).
 - `..._namelist.input`: the exact settings, to run it again with `VL.exe --namelist`.
 - `..._restart_<m>m<ss>s.vlr`: restart files, to continue the run (see above).
 - The time series also counts the trees knocked down and the debris in the air.
@@ -232,7 +232,7 @@ run (default 2 s) and saves high-quality `.mp4` files that play 60 frames per se
 | `sfcvort` | `_sfcvort.mp4` | Surface vorticity painted on the ground in 3D, the vortex above it in white |
 | `sfcwind` | `_sfcwind.mp4` | Surface wind speed on the ground in 3D, the vortex above it |
 | `swath` | `_swath.mp4` | The max wind swath on the ground in 3D (the whole track with `follow_domain`), the vortex above it |
-| `damage` | `_damage.mp4` | Up close, no fog: the trees, the damage path and flying debris; the camera follows the vortex (a faint white column). Needs `trees = 'yes'` |
+| `damage` | `_damage.mp4` | Up close, no fog: the trees, the damage path and flying debris; the camera follows the vortex (a faint white column), found again at every frame: the strongest compact vortex near the ground, and the same one from frame to frame. Needs `trees = 'yes'` |
 
 The movies are 1920x1080 on the GPU and 640x360 on the CPU build, all in the same 3D view
 (the damage movie from closer). The fog movie shows the grass, the trees and the debris too.
