@@ -251,6 +251,9 @@ struct Haze {
 };
 // a falling tree's frame: turned about a horizontal axis through the pivot (px, py, pz), the top toward (ux, uy), by the angle (c, s)
 struct TiltFrame { float px, py, pz, ux, uy, c, s; };
+// the nearest solid hit so far when it is a leafy crown: shaded once after the search (crownShade is big;
+// inside the search loop it made the GPU kernel run out of registers). A nearer bark hit clears it.
+struct CrownHit { bool on = false, tilt = false; int gi = 0, gj = 0, part = 0; float hx = 0, hy = 0, hz = 0, pw = 0; TiltFrame F{}; };
 HD inline void tiltIn(const TiltFrame& F, float x, float y, float z, bool point, float& X, float& Y, float& Z) {   // world -> tree
   if (point) { x -= F.px; y -= F.py; z -= F.pz; }
   const float a = x * F.ux + y * F.uy, b = -x * F.uy + y * F.ux;   // along the fall, across
@@ -297,7 +300,7 @@ HD inline void barkShade(float nx, float ny, float nz, float z, float h, int pal
 // a trunk or limb: solid where it is wider than about a pixel, otherwise a faint line in the haze
 HD inline void capPart(float ox, float oy, float oz, float dx, float dy, float dz, float ax, float ay, float az, float bx, float by, float bz,
                        float r, float pw, int pale, float splitZ, float h, const TiltFrame* F,
-                       float& best, float& cr, float& cg, float& cb, Haze& hz) {
+                       float& best, float& cr, float& cg, float& cb, Haze& hz, CrownHit& ch) {
   const float re = fmaxf(r, 0.5f * pw); float t;
   if (!capHit(ox, oy, oz, dx, dy, dz, ax, ay, az, bx, by, bz, re, t) || t >= best) return;
   const float px = ox + t * dx, py = oy + t * dy, pz = oz + t * dz;
@@ -308,7 +311,7 @@ HD inline void capPart(float ox, float oy, float oz, float dx, float dy, float d
   if (F) tiltOut(*F, nx, ny, nz, nx, ny, nz);
   float r_, g_, b_; barkShade(nx, ny, nz, pz, h, pz > splitZ ? 2 : pale, r_, g_, b_);
   const float al = r / re;
-  if (al > 0.85f) { best = t; cr = r_; cg = g_; cb = b_; } else hz.add(al, r_, g_, b_);
+  if (al > 0.85f) { best = t; cr = r_; cg = g_; cb = b_; ch.on = false; } else hz.add(al, r_, g_, b_);
 }
 // limb k (0..4) of a tree, from the trunk out into the crown; a short stub where the limbs broke off
 HD inline void limb(const TreeGeom& g, int gi, int gj, uint32_t seed, int k, bool stub, float& ax, float& ay, float& az, float& bx, float& by, float& bz) {
@@ -372,26 +375,28 @@ HD inline void crownShade(const TreeGeom& bg, int bi, int bj, uint32_t seed, int
 // replace it; bare twigs and limbs thinner than a pixel (pw: pixel size there) go to the haze.
 HD inline void treeTest(const TreeGeom& g, int gi, int gj, uint32_t seed, unsigned char s, float zlo, float zhi,
                         float ox, float oy, float oz, float dx, float dy, float dz, float pw, const TiltFrame* F,
-                        float& best, float& cr, float& cg, float& cb, Haze& hz) {
+                        float& best, float& cr, float& cg, float& cb, Haze& hz, CrownHit& ch) {
   const bool leafy = !(s & TS_LEAFLESS), limbs = !(s & TS_LIMBLESS); const int pale = (s & TS_DEBARK) ? 1 : 0;
   const float rt = 0.012f * g.h + 0.08f, split = zhi < g.h ? zhi - 0.7f : 1e9f;
   // the trunk: up into the crown, or the bare pole
   const float ttop = leafy ? (g.conifer ? 0.78f * g.h : g.zc + 0.25f * g.rz) : (limbs ? (g.conifer ? 0.95f : 0.88f) * g.h : 0.8f * g.h);   // seen through the gaps of a leafy crown too
   const float za = fmaxf(zlo, 0.f), zb = fminf(zhi, ttop);
-  if (zb > za) capPart(ox, oy, oz, dx, dy, dz, g.x, g.y, za, g.x, g.y, zb, rt * (1 - 0.45f * za / g.h), pw, pale, split, g.h, F, best, cr, cg, cb, hz);
+  if (zb > za) capPart(ox, oy, oz, dx, dy, dz, g.x, g.y, za, g.x, g.y, zb, rt * (1 - 0.45f * za / g.h), pw, pale, split, g.h, F, best, cr, cg, cb, hz, ch);
   {   // the limbs (through the leaves, or bare), or the stubs where they broke off
     for (int k = 0; k < 5; k++) {
       float ax, ay, az, bx, by, bz; limb(g, gi, gj, seed, k, !limbs, ax, ay, az, bx, by, bz);
       if (leafy) { bx = ax + 0.75f * (bx - ax); by = ay + 0.75f * (by - ay); bz = az + 0.75f * (bz - az); }   // hidden ends inside the leaves
       if (az < zlo || az > zhi) continue;
-      capPart(ox, oy, oz, dx, dy, dz, ax, ay, az, bx, by, bz, (limbs ? 0.42f : 0.55f) * rt, pw, pale, 1e9f, g.h, F, best, cr, cg, cb, hz);
+      capPart(ox, oy, oz, dx, dy, dz, ax, ay, az, bx, by, bz, (limbs ? 0.42f : 0.55f) * rt, pw, pale, 1e9f, g.h, F, best, cr, cg, cb, hz, ch);
     }
   }
   if (zhi < g.h) return;   // a stump has no crown
   if (leafy) {
     float tc_; int part;
     if (crownHit(g, gi, gj, seed, ox, oy, oz, dx, dy, dz, best, pw, tc_, part)) {
-      best = tc_; crownShade(g, gi, gj, seed, part, ox + tc_ * dx, oy + tc_ * dy, oz + tc_ * dz, pw, F, cr, cg, cb);
+      best = tc_;
+      ch.on = true; ch.gi = gi; ch.gj = gj; ch.part = part; ch.hx = ox + tc_ * dx; ch.hy = oy + tc_ * dy; ch.hz = oz + tc_ * dz; ch.pw = pw;
+      ch.tilt = F != nullptr; if (F) ch.F = *F;
     }
   } else if (limbs) {   // stripped: a see-through tangle of bare twigs (a few needles left on conifers)
     // the twigs: denser and sparser tufts (a fine texture up close, fading to an even gray-brown far off)
@@ -436,7 +441,8 @@ HD inline float traceTrees(const TerrainView& T, float ox, float oy, float oz, f
   const float tdx = fabsf(dx) > 1e-9f ? cs / fabsf(dx) : 1e30f, tdy = fabsf(dy) > 1e-9f ? cs / fabsf(dy) : 1e30f;
   float tmx = fabsf(dx) > 1e-9f ? ((gi + (dx > 0 ? 1 : 0)) * cs - ox) / dx : 1e30f;
   float tmy = fabsf(dy) > 1e-9f ? ((gj + (dy > 0 ? 1 : 0)) * cs - oy) / dy : 1e30f;
-  float best = tmax; int pgi = -2000000000, pgj = -2000000000, lastF = -1;
+  float best = tmax; int pgi = -2000000000, pgj = -2000000000, lastF = -1; CrownHit ch;
+  const float dxy2 = dx * dx + dy * dy, rdxy = dxy2 > 1e-12f ? 1 / sqrtf(dxy2) : 0.f;
   for (int it = 0; it < 4096; it++) {
     for (int b = -1; b <= 1; b++) for (int a = -1; a <= 1; a++) {
       const int ci = gi + a, cj = gj + b;
@@ -444,9 +450,18 @@ HD inline float traceTrees(const TerrainView& T, float ox, float oy, float oz, f
       const unsigned char s = treeState(T, ci, cj); const int form = s & 3;
       if (form != 1 && form != 3) continue;
       const TreeGeom g = treeGeom(ci, cj, cs, T.th, T.seed);
+      const float tc = fmaxf((g.x - ox) * dx + (g.y - oy) * dy + (g.zc - oz) * dz, 1.f), pw = tc * pang;
+      if (rdxy > 0) {   // skip a tree when the ray misses its bounding cylinder, or meets it only behind a solid hit or above it
+        // every part (crown, limbs, stubs, twigs; widened to half a pixel) lies within R of the trunk and below ztop:
+        // broadleaf lobes reach 1.14 rc, conifer tiers 1.08 rc, limbs 0.95 rc, stubs 0.12 h; tops at zc + 1.1 rz (zc + rz)
+        const float R = fmaxf(1.15f * g.rc, 0.12f * g.h) + 0.03f * g.h + 0.1f + 0.5f * pw, ztop = g.zc + 1.1f * g.rz + 0.1f + 0.5f * pw;
+        const float ex = g.x - ox, ey = g.y - oy, pd = fabsf(ex * dy - ey * dx) * rdxy;
+        if (pd >= R) continue;
+        const float tm = (ex * dx + ey * dy) / dxy2, hc = sqrtf(R * R - pd * pd) * rdxy;
+        if (tm - hc >= best || oz + (tm + hc) * dz > ztop) continue;   // dz < 0: the ray is lowest where it leaves
+      }
       const float zhi = form == 3 ? snapHeight(ci, cj, T.seed, g.h) : 1e9f;
-      const float tc = fmaxf((g.x - ox) * dx + (g.y - oy) * dy + (g.zc - oz) * dz, 1.f);
-      treeTest(g, ci, cj, T.seed, s, 0.f, zhi, ox, oy, oz, dx, dy, dz, tc * pang, nullptr, best, cr, cg, cb, hz);
+      treeTest(g, ci, cj, T.seed, s, 0.f, zhi, ox, oy, oz, dx, dy, dz, pw, nullptr, best, cr, cg, cb, hz, ch);
     }
     pgi = gi; pgj = gj;
     if (T.fown) {   // a tree falling over this cell
@@ -463,7 +478,7 @@ HD inline float traceTrees(const TerrainView& T, float ox, float oy, float oz, f
             const TiltFrame F = { g.x, g.y, zp, cosf(th), sinf(th), cosf(an), sinf(an) };
             float lx, ly, lz, ex, ey, ez; tiltIn(F, ox, oy, oz, true, lx, ly, lz); tiltIn(F, dx, dy, dz, false, ex, ey, ez);
             const float tc = fmaxf((g.x - ox) * dx + (g.y - oy) * dy + (g.zc - oz) * dz, 1.f);
-            treeTest(g, fgi, fgj, T.seed, s, zp, 1e9f, lx, ly, lz, ex, ey, ez, tc * pang, &F, best, cr, cg, cb, hz);
+            treeTest(g, fgi, fgj, T.seed, s, zp, 1e9f, lx, ly, lz, ex, ey, ez, tc * pang, &F, best, cr, cg, cb, hz, ch);
           }
         }
       }
@@ -472,5 +487,6 @@ HD inline float traceTrees(const TerrainView& T, float ox, float oy, float oz, f
     if (best <= tc || tc >= tX) break;
     if (tmx < tmy) { gi += sxs; tmx += tdx; } else { gj += sys; tmy += tdy; }
   }
+  if (ch.on) crownShade(treeGeom(ch.gi, ch.gj, cs, T.th, T.seed), ch.gi, ch.gj, T.seed, ch.part, ch.hx, ch.hy, ch.hz, ch.pw, ch.tilt ? &ch.F : nullptr, cr, cg, cb);
   return best;
 }

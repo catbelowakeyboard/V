@@ -494,7 +494,8 @@ static int run(const Params& p, const std::string& outDir, bool interactive) {
   }
   // the damage movie's camera follows the vortex (smoothly), from close by
   Camera dcam; dcam.x = m.Lx / 2; dcam.y = m.Ly / 2; dcam.z = 40; dcam.zoom = 0.15;
-  double vcx = NAN, vcy = NAN;   // the latest vortex center on the grid (m)
+  VortexTracker dtrack;   // the vortex it follows, found again at every frame
+  std::vector<real> zlow; std::vector<float> zsfc;
   auto movieFrame = [&]() {
     const real* zc = nullptr;   // 3D vorticity, computed once per frame time when a movie needs it
     auto vortNow = [&]() { if (!zc) zc = m.centerVorticity(); return zc; };
@@ -505,7 +506,14 @@ static int run(const Params& p, const std::string& outDir, bool interactive) {
       const unsigned char* px; const size_t bytes = (size_t)fr.W * fr.H * 3;
       if (mv.kind == 0) px = fr.render(m.tr, NX, NY, NZ, m.dx, m.dz, sx, sy, R3_FOG, 1, 1, GroundTex(), &ter.view);
       else if (mv.kind == 5) {
-        if (vcx == vcx && vcy == vcy) { dcam.x += 0.2 * (vcx - dcam.x); dcam.y += 0.2 * (vcy - dcam.y); }
+        {   // the vortex now: vorticity of the lowest levels (cyclonic positive), its strongest compact peak, followed
+          const long nh = (long)NX * NY; const int nk = std::min(3, NZ);
+          zlow.resize((size_t)nk * nh); zsfc.assign(nh, 0.f); to_host(zlow.data(), vortNow(), (size_t)nk * nh);
+          for (int k = 0; k < nk; k++) for (long q = 0; q < nh; q++) zsfc[q] += (float)(zsign * zlow[(size_t)k * nh + q] / nk);
+          if (dtrack.update(zsfc.data(), NX, NY, m.dx, 0.2 * p.movie_zeta)) {   // follow it closely, but without jerks
+            dcam.x += 0.45 * (dtrack.cx - dcam.x); dcam.y += 0.45 * (dtrack.cy - dcam.y);
+          }
+        }
         unsigned char* q = fr.render(vortNow(), NX, NY, NZ, m.dx, m.dz, sx, sy, R3_GHOST, zm, zsign, GroundTex(), &ter.view, &dcam);
         std::string lab = p.trees > 0.5 ? "trees down: " + withCommas((long)ter.treesDown()) : "";
         if (p.trees > 0.5) { const long db = (long)ter.treesDebarked(); if (db > 0) lab += " (" + withCommas(db) + " debarked)"; }
@@ -590,7 +598,6 @@ static int run(const Params& p, const std::string& outDir, bool interactive) {
     if (out || m.t >= nextDiag - 1e-9) {
       m.makeFrame(); d = m.diagnostics(); csvRow(d);
       nextDiag = m.t + dDiag;
-      if (d.zvsfc > 0.2 * p.movie_zeta) { vcx = d.cx - m.umove * m.t; vcy = d.cy - m.vmove * m.t; }   // a vortex at the ground: follow it
       auto tn = std::chrono::steady_clock::now();
       const double el = std::chrono::duration<double>(tn - t0).count();
       const double sps = el > 0 ? (m.nstep - step0) / el : 0;

@@ -103,6 +103,7 @@ struct FogRenderer {
 #endif
   unsigned char* img = nullptr;            // W*H*3 RGB on the device
   float* depth = nullptr;
+  float* surf = nullptr;                   // per pixel: the surface color and distance (between the two passes)
   const real* dust = nullptr;              // the dust cloud on the same grid (extinction per km), drawn see-through gray-brown
   const float* zlut = nullptr;             // height -> fractional level index (stretched levels); null: even levels                  // per pixel: how far the view reaches (opaque surface or thick fog), for the debris
   std::vector<unsigned char> host;
@@ -110,10 +111,10 @@ struct FogRenderer {
   static constexpr int MAXFL = 48;          // power flashes drawn at once
   float* fl = nullptr; unsigned* fn = nullptr;
   void init() {
-    img = dalloc<unsigned char>((size_t)W * H * 3); depth = dalloc<float>((size_t)W * H); host.resize((size_t)W * H * 3);
+    img = dalloc<unsigned char>((size_t)W * H * 3); depth = dalloc<float>((size_t)W * H); surf = dalloc<float>((size_t)W * H * 4); host.resize((size_t)W * H * 3);
     fl = dalloc<float>(4 * MAXFL); fn = dalloc<unsigned>(1);
   }
-  void release() { dfree(img); dfree(depth); }
+  void release() { dfree(img); dfree(depth); dfree(surf); }
 
   // fog: NZ levels of NY*NX cell-centered values (0..1), or with vort the vertical vorticity (1/s), full
   // color at |zeta| = zmax, cyclonic where zeta * zsign > 0. (sx, sy): how far the domain has moved over
@@ -144,11 +145,12 @@ struct FogRenderer {
     const float far_ = (float)(4 * dist), gsx = (float)fmod(sx, 250.0), gsy = (float)fmod(sy, 250.0);
     const int W_ = W, H_ = H; const long nh = (long)NX * NY; const bool vo = vort, ghost = mode == R3_GHOST; const float izm = 1 / zmax;
     const float* GF = gt.f; const int gw = gt.w, gny = gt.ny, gcm = gt.cmap; const float gsh = (float)gt.shift, gzm = gt.zmax, gzs = gt.zsign, gidx = (float)(1 / dx);
-    unsigned char* out = img; float* DEP = depth; const float* ZL = zlut; const real* DU = dust;
+    unsigned char* out = img; float* DEP = depth; float* SURF = surf; const float* ZL = zlut; const real* DU = dust;
     const bool ter = tv != nullptr; const TerrainView TV = tv ? *tv : TerrainView();
     const float fsx = (float)sx, fsy = (float)sy, pang = 2 * thf / H_;   // pixel angle (rad)
 
-    pfor((long)W * H, LAMBDA(long q) {
+    // two passes, so each GPU kernel stays small: the surface (sky, ground, trees, buildings), then the fog over it
+    pfor_big((long)W * H, LAMBDA(long q) {
       const int px = (int)(q % W_), py = (int)(q / W_);
       const float u = (2 * (px + 0.5f) / W_ - 1) * thf * asp, v = (1 - 2 * (py + 0.5f) / H_) * thf;
       float dxr = fx + u * rx_ + v * ux, dyr = fy + u * ry_ + v * uy, dzr = fz + v * uz;
@@ -201,6 +203,14 @@ struct FogRenderer {
         br = br + fade * (gr - br); bg = bg + fade * (gg - bg); bb = bb + fade * (gb - bb);
       }
 
+      float* S4 = SURF + q * 4; S4[0] = br; S4[1] = bg; S4[2] = bb; S4[3] = tOpaque;
+    });
+    pfor((long)W * H, LAMBDA(long q) {
+      const int px = (int)(q % W_), py = (int)(q / W_);
+      const float u = (2 * (px + 0.5f) / W_ - 1) * thf * asp, v = (1 - 2 * (py + 0.5f) / H_) * thf;
+      float dxr = fx + u * rx_ + v * ux, dyr = fy + u * ry_ + v * uy, dzr = fz + v * uz;
+      const float il = 1 / sqrtf(dxr * dxr + dyr * dyr + dzr * dzr); dxr *= il; dyr *= il; dzr *= il;
+      const float* S4 = SURF + q * 4; const float br = S4[0], bg = S4[1], bb = S4[2], tOpaque = S4[3];
       // ray through the domain box [0,lx] x [0,ly] x [0,lz]
       float t0 = 0, t1 = 1e30f;
       const float o3[3] = { ox, oy, oz }, d3[3] = { dxr, dyr, dzr }, hi3[3] = { lx, ly, lz };
