@@ -38,8 +38,8 @@ struct Params {
   double fog_depth = 0.03, fog_time = 60, fog_top = 1.2;
   // terrain
   double ground = 0, trees = 1, tree_layout = 0, tree_cover = 0.5, tree_patch_size = 0.4, tree_height = 18;
-  double tree_break = 20, tree_gusts = 1, tree_drag = 0.04, tree_debris = 40;
-  double city = 0, town_spacing = 2.5, city_break = 22, city_debris = 60;
+  double tree_break = 20, tree_gusts = 1, tree_drag = 0.04, tree_debris = 8;
+  double city = 0, town_spacing = 2.5, city_break = 22, city_debris = 12;
   // output
   double tapfrq = 30, rstfrq = 0, movie = 1, movie_frq = 2, movie_zeta = 1;
   std::string movies = "all";   // which movies to make (movieList(); "all" = every one)

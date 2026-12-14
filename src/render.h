@@ -95,6 +95,7 @@ struct FogRenderer {
 #endif
   unsigned char* img = nullptr;            // W*H*3 RGB on the device
   float* depth = nullptr;
+  const real* dust = nullptr;              // the dust cloud on the same grid (extinction per km), drawn see-through gray-brown
   const float* zlut = nullptr;             // height -> fractional level index (stretched levels); null: even levels                  // per pixel: how far the view reaches (opaque surface or thick fog), for the debris
   std::vector<unsigned char> host;
 
@@ -130,7 +131,7 @@ struct FogRenderer {
     const float far_ = (float)(4 * dist), gsx = (float)fmod(sx, 250.0), gsy = (float)fmod(sy, 250.0);
     const int W_ = W, H_ = H; const long nh = (long)NX * NY; const bool vo = vort, ghost = mode == R3_GHOST; const float izm = 1 / zmax;
     const float* GF = gt.f; const int gw = gt.w, gny = gt.ny, gcm = gt.cmap; const float gsh = (float)gt.shift, gzm = gt.zmax, gzs = gt.zsign, gidx = (float)(1 / dx);
-    unsigned char* out = img; float* DEP = depth; const float* ZL = zlut;
+    unsigned char* out = img; float* DEP = depth; const float* ZL = zlut; const real* DU = dust;
     const bool ter = tv != nullptr; const TerrainView TV = tv ? *tv : TerrainView();
     const float fsx = (float)sx, fsy = (float)sy, pang = 2 * thf / H_;   // pixel angle (rad)
 
@@ -214,6 +215,24 @@ struct FogRenderer {
           const float f10 = L1[(long)j0 * NX + i0] + a * (L1[(long)j0 * NX + i1] - L1[(long)j0 * NX + i0]);
           const float f11 = L1[(long)j1 * NX + i0] + a * (L1[(long)j1 * NX + i1] - L1[(long)j1 * NX + i0]);
           float f = (f00 + b * (f01 - f00)) + c * ((f10 + b * (f11 - f10)) - (f00 + b * (f01 - f00)));
+          if (DU) {   // the dust cloud: gray-brown, a little lighter higher up where the light reaches it
+            const real* D0 = DU + k0 * nh; const real* D1 = DU + k1 * nh;
+            const float e00 = D0[(long)j0 * NX + i0] + a * (D0[(long)j0 * NX + i1] - D0[(long)j0 * NX + i0]);
+            const float e01 = D0[(long)j1 * NX + i0] + a * (D0[(long)j1 * NX + i1] - D0[(long)j1 * NX + i0]);
+            const float e10 = D1[(long)j0 * NX + i0] + a * (D1[(long)j0 * NX + i1] - D1[(long)j0 * NX + i0]);
+            const float e11 = D1[(long)j1 * NX + i0] + a * (D1[(long)j1 * NX + i1] - D1[(long)j1 * NX + i0]);
+            const float e0 = e00 + b * (e01 - e00), ex = e0 + c * ((e10 + b * (e11 - e10)) - e0);
+            if (ex > 0.05f) {
+              // billows and wisps finer than the model grid, churning upward: puffs of dirt with gaps between them
+              const float gx = x + fsx, gy = y + fsy, tn = TV.tnow;
+              const float n = 0.62f * vnoise3(gx / 75.f, gy / 75.f, (z - 6.f * tn) / 60.f, 0xd057u) + 0.38f * vnoise3(gx / 26.f, gy / 26.f, (z - 9.f * tn) / 22.f, 0xd058u);
+              const float mod = 2.2f * smooth01(0.3f, 0.72f, n);
+              const float alpha = 1 - expf(-ex * mod * ds * 0.001f), lit = (0.78f + 0.3f * fminf(z / 400.f, 1.f)) * (0.9f + 0.2f * n);
+              cr += T * alpha * 112 * lit; cg += T * alpha * 101 * lit; cb += T * alpha * 88 * lit; T *= 1 - alpha;
+              if (T < 0.45f && tHalf > 1e29f) tHalf = t;
+              if (T < 0.01f) break;
+            }
+          }
           if (vo) {   // vorticity: invisible below 15% of zmax, then denser and brighter
             const float s = fabsf(f) * izm;
             if (s < 0.15f) continue;

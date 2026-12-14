@@ -501,6 +501,7 @@ static int run(const Params& p, const std::string& outDir, bool interactive) {
     const double sx = m.umove * m.t, sy = m.vmove * m.t; const float zm = (float)p.movie_zeta;
     for (auto& mv : movies) {
       if (!mv.f) continue;
+      fr.dust = (mv.kind == 0 || mv.kind == 5) && ter.on ? ter.dust : nullptr;   // the dust cloud in the fog and damage movies
       const unsigned char* px; const size_t bytes = (size_t)fr.W * fr.H * 3;
       if (mv.kind == 0) px = fr.render(m.tr, NX, NY, NZ, m.dx, m.dz, sx, sy, R3_FOG, 1, 1, GroundTex(), &ter.view);
       else if (mv.kind == 5) {
