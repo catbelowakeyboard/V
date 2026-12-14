@@ -91,6 +91,8 @@ struct TerrainView {
   const float *plx = nullptr, *ply = nullptr, *pla = nullptr, *pld = nullptr, *plt = nullptr;   // where, line direction, lean direction, when hit
   const int* pln = nullptr;                 // the next pole on the line (wires), or -1
   const unsigned char *pls = nullptr, *plp = nullptr;   // state (0 up, 1 leaning, 2 down), the state before
+  // power flashes: on/off, how long one lasts and how often it flickers (s); per lot of the town table, its town cell
+  int flashes = 0; float fdur = 1.5f, fstep = 0.12f; long nB = 0; const int* bown = nullptr;
 };
 
 // tree states: the form in the low 2 bits, and flags

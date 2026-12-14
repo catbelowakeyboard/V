@@ -38,8 +38,8 @@ struct Params {
   double fog_depth = 0.03, fog_time = 60, fog_top = 1.2;
   // terrain
   double ground = 0, trees = 1, tree_layout = 0, tree_cover = 0.5, tree_patch_size = 0.4, tree_height = 18;
-  double tree_break = 20, tree_gusts = 1, tree_drag = 0.04, tree_debris = 8;
-  double city = 0, town_spacing = 2.5, city_break = 22, city_debris = 12;
+  double damage_delay = 60, tree_break = 20, tree_gusts = 1, tree_drag = 0.04, tree_debris = 8;
+  double city = 0, town_spacing = 2.5, city_break = 22, city_debris = 12, power_flashes = 0;
   // output
   double tapfrq = 30, rstfrq = 0, movie = 1, movie_frq = 2, movie_zeta = 1;
   std::string movies = "all";   // which movies to make (movieList(); "all" = every one)
@@ -130,6 +130,7 @@ inline const std::vector<ParamDef>& paramDefs() {
     { "tree_cover", "Terrain", "Fraction of the ground covered by forest (patches)", "", "", P_REAL, &Params::tree_cover, 0.02, 1, {} },
     { "tree_patch_size", "Terrain", "Typical size of a forest patch (patches)", "", "km", P_REAL, &Params::tree_patch_size, 0.05, 50, {} },
     { "tree_height", "Terrain", "Typical tree height", "", "m", P_REAL, &Params::tree_height, 3, 60, {} },
+    { "damage_delay", "Terrain", "No damage (trees, buildings, power poles) for this long after the start, while the vortex settles (0 = from the start)", "", "s", P_REAL, &Params::damage_delay, 0, 1e7, {} },
     { "tree_break", "Terrain", "Wind at the tree top that breaks a typical tree (each tree +-25%)", "", "m/s", P_REAL, &Params::tree_break, 1, 200, {} },
     { "tree_gusts", "Terrain", "Trees also break on random gusts (up to ~1.8 x the wind), not only on the steady wind", "", "", P_CHOICE, &Params::tree_gusts, 0, 1,
       { { "off", "Steady wind only" }, { "on", "Gusts" } } },
@@ -140,6 +141,8 @@ inline const std::vector<ParamDef>& paramDefs() {
     { "town_spacing", "Terrain", "Typical distance between towns", "", "km", P_REAL, &Params::town_spacing, 0.8, 50, {} },
     { "city_break", "Terrain", "Wind at the roof that tears the roof off a typical house (destroyed at 1.7 x; bigger buildings are stronger)", "", "m/s", P_REAL, &Params::city_break, 1, 300, {} },
     { "city_debris", "Terrain", "Debris pieces from each destroyed building (a torn-off roof throws a third)", "", "", P_INT, &Params::city_debris, 0, 400, {} },
+    { "power_flashes", "Terrain", "Power flashes in the fog and damage movies: blue-green arcs light up the storm where power lines are hit", "", "", P_CHOICE, &Params::power_flashes, 0, 1,
+      { { "no", "No flashes" }, { "yes", "Flashes where poles lean or fall and where town buildings are hit" } } },
 
     { "tapfrq", "Output", "Output interval (saved 3D frames)", "tapfrq", "s", P_REAL, &Params::tapfrq, 0.001, 1e7, {} },
     { "rstfrq", "Output", "Restart file interval (0 = only at the end of the run)", "rstfrq", "s", P_REAL, &Params::rstfrq, 0, 1e7, {} },
@@ -151,7 +154,7 @@ inline const std::vector<ParamDef>& paramDefs() {
   return d;
 }
 inline const ParamDef* findParam(const std::string& key) {
-  for (auto& p : paramDefs()) { std::string a = p.key, b = key; std::transform(a.begin(), a.end(), a.begin(), ::tolower); std::transform(b.begin(), b.end(), b.begin(), ::tolower); if (a == b) return &p; }
+  for (auto& p : paramDefs()) { std::string a = p.key, b = key; std::transform(a.begin(), a.end(), a.begin(), ::tolower); std::transform(b.begin(), b.end(), b.begin(), ::tolower); std::replace(b.begin(), b.end(), '-', '_'); if (a == b) return &p; }
   return nullptr;
 }
 

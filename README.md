@@ -75,7 +75,11 @@ prints plain text instead. After a run it goes back to the menu with the same se
   on bridges. **Power lines** run along the paved country roads: wooden poles every 45 m with a
   crossarm and three sagging wires. A pole leans over when the wind at 9 m passes 1.25 times
   `tree_break` (each pole +-15%, with gusts) and goes down at 1.4 times that, pulling its wires
-  down. Up close it shows finer grass, soil and stones. Water counts as smooth
+  down. With `power_flashes = 'yes'` (default `'no'`) the fog and damage movies show **power
+  flashes**: blue-green arcs that light up the storm for a second or two where lines are hit (half
+  the poles that go down, some that lean, and one in eight town buildings hit, for their lines and
+  transformer). Each flickers through a few bursts and lasts at least four movie frames, so it shows
+  whatever `movie_frq` is (`power-flashes` works as a name too). Up close it shows finer grass, soil and stones. Water counts as smooth
   ground in the surface drag. `'plain'`: just grass. `'grid'`: the old dark ground with a
   250 m grid.
 - `trees = 'yes'` (default): a forest of conifers and broadleaf trees, one tree every ~7 m.
@@ -92,6 +96,10 @@ prints plain text instead. After a run it goes back to the menu with the same se
     second (most small, a few up to about 1.8 times the steady wind, as over a real forest),
     so the damage is patchy like real treefall. It falls in the direction the wind blew, so the damage path shows the pattern of
     the wind: the curved, converging treefall of a real tornado track.
+  - **No damage at first**: for the first `damage_delay` seconds (60 by default) nothing breaks:
+    no trees, buildings or power poles. The run starts with the vortex already at full strength,
+    so this lets it settle before it does damage. The dust cloud starts right away. 0 turns the
+    wait off.
   - **Damage stages**, as the wind rises past each tree's limit (`tree_break` +-25%):
     - from 0.7 times the limit, a broadleaf tree is **stripped** of its leaves (bare limbs and twigs);
     - at the limit it breaks: most are **uprooted** (they fall whole, with the root plate), some
