@@ -129,3 +129,67 @@ public:
   }
 #endif
 };
+
+// ============================================================================
+// Batched 2D cosine transforms over horizontal levels, for the pressure solve with open sides (no flow
+// through the sides' faces): X[kx, ky] = sum a[i, j] cos(pi kx (2i + 1) / 2nx) cos(pi ky (2j + 1) / 2ny).
+// Done with one real 2D FFT of the same size (Makhoul's reordering in both directions: the even samples,
+// then the odd ones backward; then a twiddle that combines the modes ky and -ky), so it costs about what
+// the periodic FFT costs. inverse(forward(a)) = nx * ny * a. Coefficients: nz levels of ny rows of nx (kx
+// fastest). Work buffers are passed in: r (nx ny nz reals) and c (ny (nx/2 + 1) nz complex values).
+// ============================================================================
+class DCT2Batch {
+public:
+  int nx = 0, ny = 0, nz = 0; real* r = nullptr; cplx* c = nullptr; real *twx = nullptr, *twy = nullptr;   // twiddles: cos, sin of pi k / 2n
+  FFT2Batch f2;
+  void init(int NX, int NY, int NZ, real* rbuf, cplx* cbuf) {
+    nx = NX; ny = NY; nz = NZ; r = rbuf; c = cbuf;
+    std::vector<real> tx(2 * nx), ty(2 * ny);
+    for (int k = 0; k < nx; k++) { tx[2 * k] = (real)cos(VL_PI * k / (2.0 * nx)); tx[2 * k + 1] = (real)sin(VL_PI * k / (2.0 * nx)); }
+    for (int k = 0; k < ny; k++) { ty[2 * k] = (real)cos(VL_PI * k / (2.0 * ny)); ty[2 * k + 1] = (real)sin(VL_PI * k / (2.0 * ny)); }
+    twx = dalloc<real>(2 * nx); twy = dalloc<real>(2 * ny); to_dev(twx, tx.data(), 2 * nx); to_dev(twy, ty.data(), 2 * ny);
+    f2.init(nx, ny, nz);
+  }
+  void release() { dfree(twx); dfree(twy); }
+  // in: the model's layout (row stride rs, level stride ls); out: the coefficients (may be in's memory)
+  void forward(const real* in, long rs, long ls, real* out) {
+    const int NX_ = nx, NY_ = ny, hx = (nx + 1) / 2, hy = (ny + 1) / 2, cx = nx / 2 + 1; const long nq = (long)ny * cx;
+    real* RB = r; const cplx* C = c; const real *TX = twx, *TY = twy;
+    pfor((long)nx * ny * nz, LAMBDA(long q) {   // reordered: v[p] = a[2p] (p < half), a[2 (n - 1 - p) + 1] (the rest)
+      const int p = (int)(q % NX_); const long b = q / NX_; const int pj = (int)(b % NY_), k = (int)(b / NY_);
+      const int i = p < hx ? 2 * p : 2 * (NX_ - 1 - p) + 1, j = pj < hy ? 2 * pj : 2 * (NY_ - 1 - pj) + 1;
+      RB[q] = in[k * ls + j * rs + i];
+    });
+    f2.forward(r, c);
+    pfor((long)nx * ny * nz, LAMBDA(long q) {   // X = Re(wx (wy V(ky, kx) + conj(wy) V(-ky, kx))) / 2, w = e^(-i pi k / 2n)
+      const int kx = (int)(q % NX_); const long b = q / NX_; const int ky = (int)(b % NY_), k = (int)(b / NY_);
+      const int my = ky ? NY_ - ky : 0; const long L = k * nq;
+      cplx a1, a2;   // V(ky, kx), V(-ky, kx) from the half spectrum
+      if (kx < cx) { a1 = C[L + (long)ky * cx + kx]; a2 = C[L + (long)my * cx + kx]; }
+      else { const cplx t1 = C[L + (long)my * cx + NX_ - kx], t2 = C[L + (long)ky * cx + NX_ - kx]; a1.re = t1.re; a1.im = -t1.im; a2.re = t2.re; a2.im = -t2.im; }
+      const real cy_ = TY[2 * ky], sy_ = TY[2 * ky + 1], cx_ = TX[2 * kx], sx_ = TX[2 * kx + 1];
+      const real zr = cy_ * (a1.re + a2.re) + sy_ * (a1.im - a2.im), zi = cy_ * (a1.im + a2.im) - sy_ * (a1.re - a2.re);   // wy a1 + conj(wy) a2
+      out[q] = R(0.5) * (cx_ * zr + sx_ * zi);
+    });
+  }
+  // coef: coefficients (compact); out: the model's layout (may be coef's memory)
+  void inverse(const real* coef, real* out, long rs, long ls) {
+    const int NX_ = nx, NY_ = ny, cx = nx / 2 + 1; const long nq = (long)ny * cx, nl = (long)nx * ny;
+    const real* RB = r; cplx* C = c; const real *TX = twx, *TY = twy;
+    pfor(nq * nz, LAMBDA(long q) {   // V = e^(i pi kx / 2nx) e^(i pi ky / 2ny) (A - i B); X at index n counts as 0
+      const int kx = (int)(q % cx); const long b = q / cx; const int ky = (int)(b % NY_), k = (int)(b / NY_);
+      const real* X = coef + k * nl;
+      auto at = [&](int y, int x) -> real { return (y >= NY_ || x >= NX_) ? R(0) : X[(long)y * NX_ + x]; };
+      const int ny2 = NY_ - ky, nx2 = NX_ - kx;
+      const real A = at(ky, kx) - at(ny2, nx2), B = at(ny2, kx) + at(ky, nx2);
+      const real cs = TX[2 * kx] * TY[2 * ky] - TX[2 * kx + 1] * TY[2 * ky + 1], sn = TX[2 * kx] * TY[2 * ky + 1] + TX[2 * kx + 1] * TY[2 * ky];
+      C[q].re = cs * A + sn * B; C[q].im = sn * A - cs * B;
+    });
+    f2.inverse(c, r);
+    pfor((long)nx * ny * nz, LAMBDA(long q) {   // undo the reordering
+      const int i = (int)(q % NX_); const long b = q / NX_; const int j = (int)(b % NY_), k = (int)(b / NY_);
+      const int pi_ = i % 2 == 0 ? i / 2 : NX_ - 1 - (i - 1) / 2, pj = j % 2 == 0 ? j / 2 : NY_ - 1 - (j - 1) / 2;
+      out[k * ls + j * rs + i] = RB[((long)k * NY_ + pj) * NX_ + pi_];
+    });
+  }
+};

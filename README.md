@@ -168,11 +168,12 @@ and no damping zone. Air the storm pushes out leaves through the sides, and air 
 replace it; the wind normal to a side, the temperature and the fog have zero gradient across
 it, and the total inflow and outflow are kept in balance, since the ground and the lid are
 solid. The pressure is solved with no flow through the sides' faces (a cosine transform, done
-as an FFT of the domain mirrored in x and y). So an updraft draws air in at low levels and
+with one real 2D FFT of the same size). So an updraft draws air in at low levels and
 lets it out aloft, as in an open atmosphere, instead of the box filling with sinking air, and
 a vortex that drifts out of the box simply leaves. The last grid column and row hold the
 boundary values, so the domain is one grid cell smaller than `L` in each direction. Open sides
-cost about 1.3-2x the run time of wrap-around sides (the mirrored pressure FFT is 4x larger).
+take about 1.3-1.4x the run time of wrap-around sides (300 x 300 x 100: 86 s instead of 63 s
+for 12 minutes on an RTX 5060 Ti).
 
 `sides = 'wrap'` gives the earlier behavior: periodic sides, where what leaves one side comes
 back in the other, with an edge zone (`edge`, a fraction of the domain width, 0.1 by default)
