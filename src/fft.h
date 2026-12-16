@@ -2,7 +2,7 @@
 // Batched real 2D FFTs over horizontal levels. Real data: nz levels of ny*nx
 // values (x fastest). Spectrum: nz levels of ny*(nx/2+1) complex values (the
 // other half of a real signal's spectrum is redundant). Unnormalized both ways.
-// GPU: cuFFT R2C / C2R.  CPU: radix-2 or Bluestein FFT (any size), one OpenMP
+// GPU: cuFFT R2C / C2R.  CPU (also --cpu): radix-2 or Bluestein FFT (any size), one OpenMP
 // thread per level.
 // ============================================================================
 #pragma once
@@ -12,42 +12,11 @@
 #include <cufft.h>
 #endif
 
-class FFT2Batch {
+// CPU: every build has it (the CUDA build uses it when started with --cpu)
+class FFT2Host {
 public:
   int nx = 0, ny = 0, nz = 0;
   long nq() const { return (long)ny * (nx / 2 + 1); }   // complex values per level
-#if VL_GPU
-  cufftHandle fwd = 0, inv = 0;
-#ifdef VL_DOUBLE
-  static constexpr cufftType kF = CUFFT_D2Z, kI = CUFFT_Z2D;
-#else
-  static constexpr cufftType kF = CUFFT_R2C, kI = CUFFT_C2R;
-#endif
-  // GPU work memory cuFFT will need for both plans (bytes)
-  static double workBytes(int NX, int NY, int NZ) {
-    int n[2] = { NY, NX }; size_t a = 0, b = 0; const int nq = NY * (NX / 2 + 1);
-    if (cufftEstimateMany(2, n, nullptr, 1, NX * NY, nullptr, 1, nq, kF, NZ, &a) != CUFFT_SUCCESS) a = 0;
-    if (cufftEstimateMany(2, n, nullptr, 1, nq, nullptr, 1, NX * NY, kI, NZ, &b) != CUFFT_SUCCESS) b = 0;
-    return (double)(a + b);
-  }
-  void init(int NX, int NY, int NZ) {
-    nx = NX; ny = NY; nz = NZ;
-    int n[2] = { NY, NX }; const int nq_ = (int)nq();
-    if (cufftPlanMany(&fwd, 2, n, nullptr, 1, NX * NY, nullptr, 1, nq_, kF, NZ) != CUFFT_SUCCESS ||
-        cufftPlanMany(&inv, 2, n, nullptr, 1, nq_, nullptr, 1, NX * NY, kI, NZ) != CUFFT_SUCCESS) {
-      fprintf(stderr, "\ncuFFT could not create a plan for %d x %d x %d (out of GPU memory?)\n", NX, NY, NZ); exit(1);
-    }
-  }
-  static void check(cufftResult r) { if (r != CUFFT_SUCCESS) { fprintf(stderr, "\ncuFFT execution failed (code %d)\n", (int)r); exit(1); } }
-#ifdef VL_DOUBLE
-  void forward(real* in, cplx* out) { check(cufftExecD2Z(fwd, in, (cufftDoubleComplex*)out)); }
-  void inverse(cplx* in, real* out) { check(cufftExecZ2D(inv, (cufftDoubleComplex*)in, out)); }
-#else
-  void forward(real* in, cplx* out) { check(cufftExecR2C(fwd, in, (cufftComplex*)out)); }
-  void inverse(cplx* in, real* out) { check(cufftExecC2R(inv, (cufftComplex*)in, out)); }
-#endif
-  ~FFT2Batch() { if (fwd) cufftDestroy(fwd); if (inv) cufftDestroy(inv); }
-#else
   // 1D transform of any length n: radix-2 when n is a power of 2, otherwise Bluestein's
   // algorithm (the DFT written as a convolution, done with radix-2 FFTs of length m >= 2n-1)
   struct Plan1 {
@@ -127,8 +96,50 @@ public:
       for (long m = 0; m < nh; m++) out[k * nh + m] = lev[m].re;
     }
   }
-#endif
 };
+
+#if VL_GPU
+class FFT2Batch {
+public:
+  int nx = 0, ny = 0, nz = 0;
+  long nq() const { return (long)ny * (nx / 2 + 1); }   // complex values per level
+  FFT2Host host;   // --cpu
+  cufftHandle fwd = 0, inv = 0;
+#ifdef VL_DOUBLE
+  static constexpr cufftType kF = CUFFT_D2Z, kI = CUFFT_Z2D;
+#else
+  static constexpr cufftType kF = CUFFT_R2C, kI = CUFFT_C2R;
+#endif
+  // GPU work memory cuFFT will need for both plans (bytes)
+  static double workBytes(int NX, int NY, int NZ) {
+    if (!onGPU()) return 0;
+    int n[2] = { NY, NX }; size_t a = 0, b = 0; const int nq = NY * (NX / 2 + 1);
+    if (cufftEstimateMany(2, n, nullptr, 1, NX * NY, nullptr, 1, nq, kF, NZ, &a) != CUFFT_SUCCESS) a = 0;
+    if (cufftEstimateMany(2, n, nullptr, 1, nq, nullptr, 1, NX * NY, kI, NZ, &b) != CUFFT_SUCCESS) b = 0;
+    return (double)(a + b);
+  }
+  void init(int NX, int NY, int NZ) {
+    nx = NX; ny = NY; nz = NZ;
+    if (!onGPU()) { host.init(NX, NY, NZ); return; }
+    int n[2] = { NY, NX }; const int nq_ = (int)nq();
+    if (cufftPlanMany(&fwd, 2, n, nullptr, 1, NX * NY, nullptr, 1, nq_, kF, NZ) != CUFFT_SUCCESS ||
+        cufftPlanMany(&inv, 2, n, nullptr, 1, nq_, nullptr, 1, NX * NY, kI, NZ) != CUFFT_SUCCESS) {
+      fprintf(stderr, "\ncuFFT could not create a plan for %d x %d x %d (out of GPU memory?)\n", NX, NY, NZ); exit(1);
+    }
+  }
+  static void check(cufftResult r) { if (r != CUFFT_SUCCESS) { fprintf(stderr, "\ncuFFT execution failed (code %d)\n", (int)r); exit(1); } }
+#ifdef VL_DOUBLE
+  void forward(real* in, cplx* out) { if (!onGPU()) { host.forward(in, out); return; } check(cufftExecD2Z(fwd, in, (cufftDoubleComplex*)out)); }
+  void inverse(cplx* in, real* out) { if (!onGPU()) { host.inverse(in, out); return; } check(cufftExecZ2D(inv, (cufftDoubleComplex*)in, out)); }
+#else
+  void forward(real* in, cplx* out) { if (!onGPU()) { host.forward(in, out); return; } check(cufftExecR2C(fwd, in, (cufftComplex*)out)); }
+  void inverse(cplx* in, real* out) { if (!onGPU()) { host.inverse(in, out); return; } check(cufftExecC2R(inv, (cufftComplex*)in, out)); }
+#endif
+  ~FFT2Batch() { if (fwd) cufftDestroy(fwd); if (inv) cufftDestroy(inv); }
+};
+#else
+typedef FFT2Host FFT2Batch;
+#endif
 
 // ============================================================================
 // Batched 2D cosine transforms over horizontal levels, for the pressure solve with open sides (no flow

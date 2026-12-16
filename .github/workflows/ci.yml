@@ -33,4 +33,4 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Build with nvcc
-        run: nvcc -O3 -std=c++17 --extended-lambda -arch=sm_75 -o VL src/vl.cu -lcufft
+        run: nvcc -O3 -std=c++17 --extended-lambda -Xcompiler -fopenmp -arch=sm_75 -o VL src/vl.cu -lcufft -lgomp

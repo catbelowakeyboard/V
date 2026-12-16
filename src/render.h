@@ -96,10 +96,10 @@ HD inline float flashLevel(const TerrainView& T, float tau, uint32_t id) {
 }
 
 struct FogRenderer {
-#if VL_GPU || defined(VL_HIRES)
-  static constexpr int W = 1920, H = 1080;
+#ifdef VL_HIRES
+  int W = 1920, H = 1080;
 #else
-  static constexpr int W = 640, H = 360;   // smaller frames keep CPU runs quick
+  int W = onGPU() ? 1920 : 640, H = onGPU() ? 1080 : 360;   // smaller frames keep CPU runs (and --cpu) quick
 #endif
   unsigned char* img = nullptr;            // W*H*3 RGB on the device
   float* depth = nullptr;

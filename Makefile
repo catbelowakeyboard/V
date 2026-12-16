@@ -1,5 +1,5 @@
 # Linux / WSL / macOS builds of VortexLab.
-#   make        GPU version (needs the CUDA Toolkit)  -> ./VL
+#   make        GPU version (needs the CUDA Toolkit)  -> ./VL   (./VL --cpu runs it on the CPU)
 #   make cpu    CPU version, all cores via OpenMP     -> ./VL-cpu
 # On Windows use build.bat instead.
 
@@ -9,7 +9,7 @@ SRC  := src/vl.cu
 HDRS := $(wildcard src/*.h)
 
 VL: $(SRC) $(HDRS)
-	$(NVCC) -O3 -std=c++17 --extended-lambda -arch=native -o $@ $(SRC) -lcufft
+	$(NVCC) -O3 -std=c++17 --extended-lambda -Xcompiler -fopenmp -arch=native -o $@ $(SRC) -lcufft -lgomp
 
 cpu: VL-cpu
 VL-cpu: $(SRC) $(HDRS)

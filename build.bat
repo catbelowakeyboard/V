@@ -59,7 +59,7 @@ if errorlevel 1 goto :no_vs
 echo %G%found%N% %D%^(%VSDIR%^)%N%
 
 :build
-set "NVFLAGS=-O3 -std=c++17 --extended-lambda -o VL.exe src\vl.cu -lcufft"
+set "NVFLAGS=-O3 -std=c++17 --extended-lambda -Xcompiler /openmp -o VL.exe src\vl.cu -lcufft"
 if /i "%MODE%"=="dist" goto :build_dist
 echo %C%  [3/3]%N% Compiling VL.exe ...... %D%for the GPU in this computer (about a minute)%N%
 echo %D%

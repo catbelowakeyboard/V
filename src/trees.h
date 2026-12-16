@@ -10,12 +10,6 @@
 #pragma once
 #include "backend.h"
 
-HD inline uint32_t thash(uint32_t a, uint32_t b, uint32_t c) {
-  uint32_t h = a * 0x8da6b343u ^ b * 0xd8163841u ^ c * 0xcb1ab31fu ^ 0x9e3779b9u;
-  h ^= h >> 16; h *= 0x7feb352du; h ^= h >> 15; h *= 0x846ca68bu; h ^= h >> 16;
-  return h;
-}
-HD inline float hf(uint32_t h) { return (float)(h >> 8) * (1.f / 16777216.f); }   // 0..1
 HD inline float smooth01(float e0, float e1, float x) { float t = (x - e0) / (e1 - e0); t = t < 0 ? 0 : (t > 1 ? 1 : t); return t * t * (3 - 2 * t); }
 
 // smooth value noise, 0..1
