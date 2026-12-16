@@ -65,6 +65,11 @@
   pert         = 0.3,           ! Random theta noise (breaks symmetry) [K]  (CM1: irandp/ptpert)
   seed         = 1,             ! Random seed
 
+ ! ---- Inflow turbulence ----
+  turb_amp     = 0,             ! Random theta pushes in blocks along the sides, renewed every turb_time, so the air flowing in turns turbulent (0 = off; about 0.5 K for 10 m/s inflow, 2 K for 20 m/s; works best with sgs = 'smag') [K]
+  turb_block   = 8,             ! Block size in grid cells (as tall as wide); the strip along each side is 3 blocks wide and reaches half the domain depth
+  turb_time    = 20,            ! New random values this often: about the time the inflow takes to cross one block [s]
+
  ! ---- Ground fog ----
   fog_mode     = 'patches',     ! Fog on the ground: layer patches
   fog_patches  = 8,             ! Number of fog patches at a time (patches mode)
@@ -75,6 +80,7 @@
   fog_top      = 2,             ! Lifted fog evaporates above this height (0 = never) [km]
 
  ! ---- Terrain ----
+  surface      = 'on',          ! All the terrain at once: off leaves out the trees and towns (and their damage, debris, dust and power lines) but keeps their settings for when it is on again: off on
   ground       = 'grass',       ! Ground surface in the fog movie: grass grid
   trees        = 'yes',         ! Trees: slow the wind near the ground, break in strong wind (debris, damage path): no yes
   tree_layout  = 'patches',     ! Where the trees are: patches everywhere

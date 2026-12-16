@@ -38,6 +38,8 @@ both builds give the same results to within single-precision rounding.
 | `--out DIR`, `--device N` | Folder for the run folders (default `output`); which GPU to use |
 | `VL.exe --restart run_restart_020m00s.vlr --namelist` | Continues a run from its restart file, with the settings in `namelist.input` (set `timax` past the restart time). From the menu: **Continue a run from a restart file** |
 | `--no-nc` | Skip the NetCDF (`.nc`) file; the time series, settings and movies are still written. Works with the menu too (`VL.exe --no-nc`) |
+| `VL.exe --make-movie output\vortexlab_tornado_...` | Makes the movies for a finished run (one done with `movie = 'off'`, or to remake them after changing `movies` or `movie_frq` in its `_namelist.input`): the run is done again from its saved settings with movies on, and only the `.mp4` files are written into its folder. Same storm; small details can differ because the time steps land on the movie frames. From the menu: **Make the movies for a finished run** |
+| `--cpu` | Runs on all CPU cores instead of the GPU (no GPU needed, much slower, 640x360 movies). Works with any of the above (`VL.exe --cpu --namelist`) |
 
 If the namelist file doesn't exist, `VL.exe` writes a commented template you can edit.
 `namelist.input` in this folder is an example. Press **Ctrl+C** to stop a run early; the
@@ -65,6 +67,11 @@ prints plain text instead. After a run it goes back to the menu with the same se
   it builds up, and `fog_top` the height above which lifted fog evaporates (0 = never).
 
 ## Terrain
+
+`surface` switches all of it at once. With `surface = 'off'` a run has no trees or towns (so no
+damage, debris, dust or power lines), whatever `trees` and `city` say, but those settings keep
+their values: `surface = 'on'` (default) brings them back as they were. The ground in the
+movies (`ground`) stays as it is. It can't change when continuing a run.
 
 - `ground = 'grass'` (default): countryside under a stormy sky in the fog and damage movies,
   all generated from `seed`: farm fields with their own crops (wheat with tramlines, corn
@@ -179,6 +186,27 @@ for 12 minutes on an RTX 5060 Ti).
 back in the other, with an edge zone (`edge`, a fraction of the domain width, 0.1 by default)
 where the storm's disturbance is removed before it can wrap around. The ground is solid
 (free-slip, no-slip, or with surface drag) and the top is a lid.
+
+## Inflow turbulence
+
+With open sides, the air flowing in is a copy of the air at the edge, so it comes in smooth,
+and the starting noise (`pert`) is carried out within a few minutes. `turb_amp` keeps the
+inflow turbulent (the cell perturbation method of Munoz-Esparza et al.): the temperature is
+pushed by random amounts, up to +-`turb_amp` over each `turb_time`, in blocks of
+`turb_block` grid cells (8, as tall as wide) in a strip 3 blocks wide along each side, up to
+half the domain depth. Air crossing the strip picks up the temperature differences and turns
+them into eddies on its way in. Only the temperature is pushed, so no extra wind has to be
+cleaned up by the pressure solve, and blocks of 8 cells are large enough that the
+numerical diffusion doesn't remove them at once. A good size is about U^2 / 200 K for an
+inflow of U m/s (0.5 K for 10 m/s, 2 K for 20 m/s); `turb_time` is about the time the inflow
+takes to cross one block (20 s by default). Use it with `sgs = 'smag'`. The random values come
+from the `seed`, the block and the time, so a run repeats exactly and a continued run (restart)
+matches one that ran straight through. With wrap-around sides the strip starts where the edge
+zone ends. `turb_amp = 0` (the default) turns it off.
+
+With `preset = 'tornado'`, `sgs = 'smag'` and `turb_amp = 1`, the vertical wind 100 m up near
+the sides varies by about 1.2 m/s after 10 minutes (0.08 m/s without), and still by 0.65 m/s
+just inside the strip (0.13 m/s without), where the air carries the eddies on toward the vortex.
 
 ## Vertical grid
 

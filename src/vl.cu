@@ -5,12 +5,14 @@
 //   VL.exe --namelist [file]    run from a namelist file (default namelist.input)
 //   VL.exe --advanced [file]    same as --namelist
 //   VL.exe --restart file.vlr   continue a run (with --namelist: changed settings)
+//   VL.exe --cpu ...            run on the CPU cores instead of the GPU (any of the above)
 //   VL.exe --help
 //
 // Output: a 3D NetCDF file (time, z, y, x) for VisIt / ParaView / Python, a CSV
 // time series, and a copy of the settings as a namelist file.
 //
-// Build (GPU):  nvcc -O3 -std=c++17 --extended-lambda -o VL.exe src/vl.cu -lcufft
+// Build (GPU):  nvcc -O3 -std=c++17 --extended-lambda -Xcompiler /openmp -o VL.exe src/vl.cu -lcufft
+//               (Linux: -Xcompiler -fopenmp -lgomp; the OpenMP flag makes --cpu use every core)
 // Build (CPU):  g++ -O3 -std=c++17 -fopenmp -x c++ src/vl.cu -o VL
 // ============================================================================
 #include "backend.h"
@@ -24,7 +26,11 @@
 #include "ui.h"
 #include <csignal>
 #include <chrono>
+#include <condition_variable>
 #include <ctime>
+#include <deque>
+#include <mutex>
+#include <thread>
 #include <filesystem>
 #include <iostream>
 #include <string>
@@ -34,7 +40,7 @@ static volatile sig_atomic_t g_stop = 0;
 static bool g_noNc = false;   // --no-nc: skip the NetCDF file (and the VisIt files that open it)
 // continuing a run: the restart file, and the settings it was made with (some can't change)
 static RestartFile* g_rst = nullptr; static Params g_rstParams;
-static const char* kLocked[] = { "nx", "ny", "nz", "L", "H", "dz_bot", "follow_domain", "seed", "trees", "tree_layout", "tree_cover", "tree_patch_size", "tree_height",
+static const char* kLocked[] = { "nx", "ny", "nz", "L", "H", "dz_bot", "follow_domain", "seed", "surface", "trees", "tree_layout", "tree_cover", "tree_patch_size", "tree_height",
                                  "ground", "city", "town_spacing" };
 static bool isLocked(const char* key) { for (auto k : kLocked) if (strcmp(k, key) == 0) return true; return false; }
 static void onSigint(int) { g_stop = 1; }
@@ -98,37 +104,89 @@ static int closeMovie(FILE* f) {
 #endif
 }
 
+// Movie frames go to ffmpeg from a background thread, so the GPU renders the next frame while the last one
+// is piped (13% of a default run with all six movies). One queue, so each movie's frames stay in order; when
+// `cap` frames wait, the run waits for ffmpeg. A movie whose ffmpeg stopped gets no more frames; close the
+// files only after finish(), as frames for them may still be queued.
+struct FrameWriter {
+  struct Job { FILE* f; std::vector<unsigned char> px; int id; };
+  std::mutex mu; std::condition_variable cv; std::deque<Job> q; std::vector<std::vector<unsigned char>> pool;
+  std::vector<char> bad; bool done = false; std::thread th; static const size_t cap = 12;
+  void start(int movies) {
+    bad.assign(movies, 0);
+    th = std::thread([this] {
+      for (;;) {
+        Job j;
+        { std::unique_lock<std::mutex> lk(mu); cv.wait(lk, [&] { return done || !q.empty(); }); if (q.empty()) return; j = std::move(q.front()); q.pop_front(); }
+        cv.notify_all();
+        const bool ok = fwrite(j.px.data(), 1, j.px.size(), j.f) == j.px.size();
+        std::lock_guard<std::mutex> lk(mu); if (!ok) bad[j.id] = 1; pool.push_back(std::move(j.px));
+      }
+    });
+  }
+  // queue a copy of a frame for movie id; false: its ffmpeg stopped taking frames
+  bool put(int id, FILE* f, const unsigned char* px, size_t n) {
+    std::unique_lock<std::mutex> lk(mu);
+    cv.wait(lk, [&] { return q.size() < cap || bad[id]; });
+    if (bad[id]) return false;
+    std::vector<unsigned char> b; if (!pool.empty()) { b = std::move(pool.back()); pool.pop_back(); }
+    lk.unlock(); b.assign(px, px + n); lk.lock();
+    q.push_back({ f, std::move(b), id }); lk.unlock(); cv.notify_all();
+    return true;
+  }
+  void finish() { if (!th.joinable()) return; { std::lock_guard<std::mutex> lk(mu); done = true; } cv.notify_all(); th.join(); }
+  ~FrameWriter() { finish(); }
+};
+
 // ------------------------------------------------------------------ device ----
 struct DeviceInfo { std::string name; double freeBytes = 0, totalBytes = 0; bool ok = true; };
 static DeviceInfo setupDevice(int dev) {
   DeviceInfo d;
 #if VL_GPU
-  int count = 0;
-  if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0) {
-    d.ok = false;
-    d.name = "no NVIDIA GPU found";
+  if (!g_cpu) {
+    int count = 0;
+    if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0) {
+      d.ok = false;
+      d.name = "no NVIDIA GPU found";
+      return d;
+    }
+    if (dev < 0 || dev >= count) { fprintf(stderr, "  note: there is no GPU %d (found %d); using GPU 0\n", dev, count); dev = 0; }
+    CUDA_CHECK(cudaSetDevice(dev));
+    cudaDeviceProp pr; CUDA_CHECK(cudaGetDeviceProperties(&pr, dev));
+    size_t fr = 0, tot = 0; CUDA_CHECK(cudaMemGetInfo(&fr, &tot));
+    char b[512]; snprintf(b, sizeof b, "GPU %d: %s (%.1f GB, compute %d.%d)", dev, pr.name, tot / 1e9, pr.major, pr.minor);
+    d.name = b; d.freeBytes = (double)fr; d.totalBytes = (double)tot;
     return d;
   }
-  if (dev < 0 || dev >= count) { fprintf(stderr, "  note: there is no GPU %d (found %d); using GPU 0\n", dev, count); dev = 0; }
-  CUDA_CHECK(cudaSetDevice(dev));
-  cudaDeviceProp pr; CUDA_CHECK(cudaGetDeviceProperties(&pr, dev));
-  size_t fr = 0, tot = 0; CUDA_CHECK(cudaMemGetInfo(&fr, &tot));
-  char b[512]; snprintf(b, sizeof b, "GPU %d: %s (%.1f GB, compute %d.%d)", dev, pr.name, tot / 1e9, pr.major, pr.minor);
-  d.name = b; d.freeBytes = (double)fr; d.totalBytes = (double)tot;
-#else
+#endif
   (void)dev;
   int th = 1;
 #ifdef _OPENMP
   th = omp_get_max_threads();
 #endif
-  d.name = "CPU, " + std::to_string(th) + " thread" + (th > 1 ? "s" : "") + " (OpenMP build, no GPU)";
+  d.name = "CPU, " + std::to_string(th) + " thread" + (th > 1 ? "s" : "") + (VL_GPU ? " (--cpu, GPU not used)" : " (OpenMP build, no GPU)");
   d.freeBytes = 0;
-#endif
   return d;
 }
 
 // ------------------------------------------------------------ settings view ----
-static void printSummary(const Params& p, const DeviceInfo& dev) {
+// FFT sizes with only the factors 2, 3, 5 and 7 are fast; others (299 = 13 x 23) make the pressure solve
+// slower (299 -> 300 points: the FFTs 40% faster, the whole model 6% on an RTX 5070 Ti)
+static bool fastFFTSize(int n) { for (int f : { 2, 3, 5, 7 }) while (n % f == 0) n /= f; return n == 1; }
+static void fftSizeNote(const Params& p) {
+  const int e = p.sides < 0.5 ? 1 : 0;   // open sides: the FFT has nx - 1 points (the last column holds the boundary)
+  std::string tip;
+  for (int a = 0; a < 2; a++) {
+    const char* key = a ? "ny" : "nx"; const int n = (int)(a ? p.ny : p.nx) - e;
+    if (n < 16 || fastFFTSize(n)) continue;
+    int m = n; while (!fastFFTSize(m)) m++;
+    tip += std::string(tip.empty() ? "" : ", ") + key + " = " + std::to_string(m + e);
+  }
+  if (!tip.empty()) printf("    tip: %s would make the pressure solve faster (FFT sizes with only the factors 2, 3, 5 and 7)\n", tip.c_str());
+}
+
+static void printSummary(const Params& set, const DeviceInfo& dev) {
+  const Params p = withSurface(set);   // what the run will use
   const GridInfo g = gridInfo(p);
   std::string e; const int nv = (int)parseOutVars(p.output_vars, e).size();
   const double frames = floor(p.timax * 60 / p.tapfrq + 1e-9) + 1 + (fmod(p.timax * 60, p.tapfrq) > 1e-6 ? 1 : 0);
@@ -136,19 +194,25 @@ static void printSummary(const Params& p, const DeviceInfo& dev) {
          ui::dot(), ui::bold(), (int)p.nx, (int)p.ny, (int)p.nz, ui::rst(), withCommas(g.cells).c_str(), g.dx, g.dz, 2 * p.H * 1000 / p.nz - g.dz, p.L, g.ly, p.H);
   { std::vector<double> zw; const std::string e = verticalGrid(p, zw); if (!e.empty()) printf("  %s %s%s%s\n", ui::dot(), ui::alert(), e.c_str(), ui::rst()); }
   const double need = Model3D::deviceBytes(p);
-#if VL_GPU
-  const bool big = need > 0.95 * dev.freeBytes;
-  printf("  %s Needs about %s of GPU memory (%s free)%s%s%s\n", ui::dot(), fmtMB(need).c_str(), fmtMB(dev.freeBytes).c_str(),
-         big ? ui::alert() : "", big ? "  <-- TOO LARGE: lower nx, ny or nz" : "", big ? ui::rst() : "");
-#else
-  (void)dev; printf("  %s Needs about %s of memory\n", ui::dot(), fmtMB(need).c_str());
-#endif
+  fftSizeNote(p);
+  if (onGPU()) {
+    const bool big = need > 0.95 * dev.freeBytes;
+    printf("  %s Needs about %s of GPU memory (%s free)%s%s%s\n", ui::dot(), fmtMB(need).c_str(), fmtMB(dev.freeBytes).c_str(),
+           big ? ui::alert() : "", big ? "  <-- TOO LARGE: lower nx, ny or nz" : "", big ? ui::rst() : "");
+  } else printf("  %s Needs about %s of memory\n", ui::dot(), fmtMB(need).c_str());
   if (g_noNc) printf("  %s Output: no NetCDF file (--no-nc); the time series, settings and movies are still written\n", ui::dot());
   else printf("  %s Output: %d variable%s x %.0f frames (every %g s) = about %s of NetCDF\n", ui::dot(), nv, nv == 1 ? "" : "s", frames, p.tapfrq,
               fmtMB(nv * g.cells * 4.0 * frames).c_str());
   if (p.forcing > 0.5)
     printf("  %s Updraft forcing from %.2f to %.2f km high (%.2f m/s2 at its middle, %.2f km radius)\n", ui::dot(),
            std::max(0.0, p.fzc - p.fdep / 2), p.fzc + p.fdep / 2, p.fB, p.frad);
+  if (p.turb_amp > 0) {
+    printf("  %s Inflow turbulence: +-%g K in %.0f m blocks along the sides (a strip %.0f m wide, up to %.2f km high), new every %g s\n", ui::dot(),
+           p.turb_amp, p.turb_block * g.dx, 3 * p.turb_block * g.dx, p.H / 2, p.turb_time);
+    if (p.sgs < 0.5) printf("    note: sgs = 'smag' (Smagorinsky) suits a turbulent flow better than the constant eddy viscosity\n");
+  }
+  if (set.surface < 0.5 && (set.trees > 0.5 || set.city > 0.5))
+    printf("  %s Surface off: no trees or towns this run (their settings stay as they are for surface = 'on')\n", ui::dot());
   if (p.trees > 0.5)
     printf("  %s Trees: %s, %g m tall, break at about %g m/s%s\n", ui::dot(),
            p.tree_layout < 0.5 ? (std::to_string((int)lround(p.tree_cover * 100)) + "% of the ground in forest patches").c_str() : "forest everywhere",
@@ -255,6 +319,8 @@ static bool lockedMatch(const Params& p) {
   return ok;
 }
 
+static int makeMovies(std::string path, const DeviceInfo& dev);
+
 // Interactive menu. Returns true to run with the chosen settings.
 // pick: start by choosing a preset; otherwise go straight to the current settings.
 static bool menu(Params& p, const DeviceInfo& dev, bool pick = true) {
@@ -264,6 +330,7 @@ static bool menu(Params& p, const DeviceInfo& dev, bool pick = true) {
     for (size_t i = 0; i < pl.size(); i++) printf("   %s%zu%s  %s\n", ui::accent(), i + 1, ui::rst(), pl[i].label);
     printf("   %s%zu%s  Load settings from a namelist file\n", ui::accent(), pl.size() + 1, ui::rst());
     printf("   %s%zu%s  Continue a run from a restart file (.vlr)\n", ui::accent(), pl.size() + 2, ui::rst());
+    printf("   %s%zu%s  Make the movies for a finished run\n", ui::accent(), pl.size() + 3, ui::rst());
     printf("   %sq%s  Quit\n", ui::accent(), ui::rst());
     for (;;) {
       std::string c = ask("\n" + ui::prompt("Choice [1]: "));
@@ -277,6 +344,13 @@ static bool menu(Params& p, const DeviceInfo& dev, bool pick = true) {
         if (f.empty() || !loadRestart(f, p)) continue;
         printf("  Continuing from t = %s. Set timax (the total run length) past that, change any other settings, then r.\n", fmtTime(g_rst->ms.t).c_str());
         break;
+      }
+      if (*end == 0 && k == (long)pl.size() + 3) {
+        std::string f = ask(ui::prompt("Run folder (drag it here, or type its path): "));
+        if (f.size() >= 2 && (f[0] == '"' || f[0] == '\'') && f.back() == f[0]) f = f.substr(1, f.size() - 2);
+        if (!f.empty()) makeMovies(f, dev);
+        printf("\n  Pick another starting point, or q to quit.\n");
+        continue;
       }
       if (*end == 0 && k == (long)pl.size() + 1) {
         std::string f = ask(ui::prompt("Namelist file [namelist.input]: ")); if (f.empty()) f = "namelist.input";
@@ -297,9 +371,7 @@ static bool menu(Params& p, const DeviceInfo& dev, bool pick = true) {
     if (c.empty()) continue;
     if (c == "q" || c == "Q") return false;
     if (c == "r" || c == "R") {
-#if VL_GPU
-      if (Model3D::deviceBytes(p) > 0.95 * dev.freeBytes) { printf("  %s Not enough GPU memory for this grid. Lower nx, ny or nz.\n", ui::bang()); continue; }
-#endif
+      if (onGPU() && Model3D::deviceBytes(p) > 0.95 * dev.freeBytes) { printf("  %s Not enough GPU memory for this grid. Lower nx, ny or nz.\n", ui::bang()); continue; }
       if (!timaxOk(p) || !gridOk(p)) continue;
       return true;
     }
@@ -420,22 +492,30 @@ static void writeVisitFiles(const std::string& base, const std::string& ncName, 
 
 // ---------------------------------------------------------------------- run ----
 // interactive: ask after the run whether to keep the video
-static int run(const Params& p, const std::string& outDir, bool interactive) {
+// set: the settings as chosen (saved with the output and in restart files); p: what the run uses (withSurface).
+// movieBase (--make-movie): only make the movies, as <movieBase>_<movie>.mp4 in a finished run's folder;
+// nothing else is written there.
+static int run(const Params& set, const std::string& outDir, bool interactive, const std::string& movieBase = "") {
+  const bool movOnly = !movieBase.empty(), noNc = g_noNc || movOnly;
+  Params p = withSurface(set); if (movOnly) p.movie = 1;
   std::string err; const std::vector<int> vars = parseOutVars(p.output_vars, err);
   if (!err.empty()) { fprintf(stderr, "  %s %s\n", ui::bang(), err.c_str()); return 1; }
 
-  // each run gets its own folder inside the output folder: <outDir>/vortexlab_<preset>_<date>/
   char stampb[32]; time_t now = time(nullptr); strftime(stampb, sizeof stampb, "%Y%m%d_%H%M%S", localtime(&now));
-  std::string runName = "vortexlab_" + p.preset + "_" + stampb;
-  std::error_code ec; std::filesystem::create_directories(outDir, ec);
-  for (int k = 2; !ec && std::filesystem::exists(joinPath(outDir, runName), ec); k++)   // two runs in the same second
-    runName = "vortexlab_" + p.preset + "_" + stampb + "_" + std::to_string(k);
-  const std::string runDir = joinPath(outDir, runName);
-  if (!ec) std::filesystem::create_directory(runDir, ec);
-  if (ec) { fprintf(stderr, "  %s Cannot create output folder %s: %s\n", ui::bang(), runDir.c_str(), ec.message().c_str()); return 1; }
+  std::string base = movieBase;
+  if (!movOnly) {
+    // each run gets its own folder inside the output folder: <outDir>/vortexlab_<preset>_<date>/
+    std::string runName = "vortexlab_" + p.preset + "_" + stampb;
+    std::error_code ec; std::filesystem::create_directories(outDir, ec);
+    for (int k = 2; !ec && std::filesystem::exists(joinPath(outDir, runName), ec); k++)   // two runs in the same second
+      runName = "vortexlab_" + p.preset + "_" + stampb + "_" + std::to_string(k);
+    const std::string runDir = joinPath(outDir, runName);
+    if (!ec) std::filesystem::create_directory(runDir, ec);
+    if (ec) { fprintf(stderr, "  %s Cannot create output folder %s: %s\n", ui::bang(), runDir.c_str(), ec.message().c_str()); return 1; }
 
-  // output file names (the files keep the run name, so they still make sense if moved)
-  const std::string base = joinPath(runDir, runName);
+    // output file names (the files keep the run name, so they still make sense if moved)
+    base = joinPath(runDir, runName);
+  }
   const std::string ncName = base + ".nc", csvName = base + "_timeseries.csv", nmlName = base + "_namelist.input";
 
   const RestartFile* rf = g_rst;
@@ -452,28 +532,28 @@ static int run(const Params& p, const std::string& outDir, bool interactive) {
   for (int k = 0; k < NZ; k++) zs[k] = (float)m.zcH[k];   // stretched levels
   std::vector<NcWriter::Att> g = {
     { "Conventions", true, "CF-1.6", 0 }, { "title", true, "VortexLab 3D output", 0 },
-    { "source", true, std::string("VortexLab ") + VL_VERSION + ": simplified CM1-style 3D Boussinesq vortex model (" + (VL_GPU ? "CUDA" : "CPU") + " build)", 0 },
+    { "source", true, std::string("VortexLab ") + VL_VERSION + ": simplified CM1-style 3D Boussinesq vortex model (" + (onGPU() ? "CUDA" : "CPU") + " run)", 0 },
     { "history", true, std::string("Created ") + stampb, 0 }, { "param_preset", true, p.preset, 0 }, { "param_output_vars", true, p.output_vars, 0 },
   };
   if (rf) g.push_back({ "restart_from", true, absPath(rf->path), 0 });
   for (auto& d : paramDefs()) {
-    if (d.type == P_CHOICE) g.push_back({ std::string("param_") + d.key, true, fmtVal(d, p), 0 });
-    else g.push_back({ std::string("param_") + d.key, false, "", p.*(d.ptr) });
+    if (d.type == P_CHOICE) g.push_back({ std::string("param_") + d.key, true, fmtVal(d, set), 0 });
+    else g.push_back({ std::string("param_") + d.key, false, "", set.*(d.ptr) });
   }
   std::vector<NcWriter::Var3> v3;
   for (int vi : vars) { auto& o = outVars()[vi]; v3.push_back({ o.nc, { { "units", true, o.units, 0 }, { "long_name", true, o.longname, 0 } } }); }
   NcWriter nc;
-  if (!g_noNc && !nc.open(ncName, NX, NY, NZ, xs, ys, zs, g, v3)) { fprintf(stderr, "  %s Cannot create %s\n", ui::bang(), ncName.c_str()); return 1; }
-  FILE* csv = fopen(csvName.c_str(), "w");
-  if (!csv) { fprintf(stderr, "  %s Cannot create %s\n", ui::bang(), csvName.c_str()); return 1; }
-  fprintf(csv, "time_s,dt_s,step,max_wind_sfc_ms,max_wind_ms,max_zeta_sfc_s-1,max_zeta_s-1,min_pprime_hPa,max_w_ms,min_w_ms,mean_ke_m2s-2,center_x_km,center_y_km,trees_down,debris_flying,buildings_hit,buildings_destroyed\n");
-  writeNamelist(nmlName, p);
+  if (!noNc && !nc.open(ncName, NX, NY, NZ, xs, ys, zs, g, v3)) { fprintf(stderr, "  %s Cannot create %s\n", ui::bang(), ncName.c_str()); return 1; }
+  FILE* csv = movOnly ? nullptr : fopen(csvName.c_str(), "w");
+  if (!movOnly && !csv) { fprintf(stderr, "  %s Cannot create %s\n", ui::bang(), csvName.c_str()); return 1; }
+  if (csv) fprintf(csv, "time_s,dt_s,step,max_wind_sfc_ms,max_wind_ms,max_zeta_sfc_s-1,max_zeta_s-1,min_pprime_hPa,max_w_ms,min_w_ms,mean_ke_m2s-2,center_x_km,center_y_km,trees_down,debris_flying,buildings_hit,buildings_destroyed\n");
+  if (!movOnly) writeNamelist(nmlName, set);
   bool hasFog = false; for (int vi : vars) if (std::string(outVars()[vi].nc) == "fog") hasFog = true;
-  if (!g_noNc) writeVisitFiles(base, ncName, p, hasFog);
+  if (!noNc) writeVisitFiles(base, ncName, p, hasFog);
 
   // movies (movieList()): each one is its own ffmpeg; the map movies update their swaths after every step
-  struct Movie { int kind; std::string name; FILE* f; long frames; };
-  std::vector<Movie> movies; FogRenderer fr; SurfaceFields sfc; bool needSfc = false;
+  struct Movie { int kind; std::string name; FILE* f; long frames; bool stopped; };
+  std::vector<Movie> movies; FrameWriter writer; FogRenderer fr; SurfaceFields sfc; bool needSfc = false;
   const float zsign = p.fcor < 0 ? -1.f : 1.f;   // cyclonic: the sense of the background rotation
   if (p.movie > 0.5) {
     std::string e; const std::vector<int> kinds = parseMovies(p.movies, e);
@@ -487,11 +567,12 @@ static int run(const Params& p, const std::string& outDir, bool interactive) {
         sfc.update(m.u, m.v, m.t); needSfc = true;
       }
       if (!fr.img) { fr.init(); fr.zlut = m.zlutC; }
-      Movie mv{ k, base + movieList()[k].suffix + ".mp4", nullptr, 0 };
+      Movie mv{ k, base + movieList()[k].suffix + ".mp4", nullptr, 0, false };
       mv.f = openMovie(ff, mv.name, fr.W, fr.H);
       if (mv.f) movies.push_back(mv); else printf("  note: could not start ffmpeg for %s.\n", mv.name.c_str());
     }
   }
+  if (!movies.empty()) writer.start((int)movies.size());
   // the damage movie's camera follows the vortex (smoothly), from close by
   Camera dcam; dcam.x = m.Lx / 2; dcam.y = m.Ly / 2; dcam.z = 40; dcam.zoom = 0.15;
   VortexTracker dtrack;   // the vortex it follows, found again at every frame
@@ -500,8 +581,9 @@ static int run(const Params& p, const std::string& outDir, bool interactive) {
     const real* zc = nullptr;   // 3D vorticity, computed once per frame time when a movie needs it
     auto vortNow = [&]() { if (!zc) zc = m.centerVorticity(); return zc; };
     const double sx = m.umove * m.t, sy = m.vmove * m.t; const float zm = (float)p.movie_zeta;
-    for (auto& mv : movies) {
-      if (!mv.f) continue;
+    for (size_t mi = 0; mi < movies.size(); mi++) {
+      Movie& mv = movies[mi];
+      if (!mv.f || mv.stopped) continue;
       fr.dust = (mv.kind == 0 || mv.kind == 5) && ter.on ? ter.dust : nullptr;   // the dust cloud in the fog and damage movies
       const unsigned char* px; const size_t bytes = (size_t)fr.W * fr.H * 3;
       if (mv.kind == 0) px = fr.render(m.tr, NX, NY, NZ, m.dx, m.dz, sx, sy, R3_FOG, 1, 1, GroundTex(), &ter.view);
@@ -535,20 +617,21 @@ static int run(const Params& p, const std::string& outDir, bool interactive) {
         colorbar(q, fr.W, fr.H, (fr.W - cw) / 2, (fr.W + cw) / 2, fr.H - ch - fr.H / 14, fr.H - fr.H / 14, mv.kind == 2, zm, zsign);
         px = q;
       }
-      if (fwrite(px, 1, bytes, mv.f) == bytes) { mv.frames++; continue; }
+      if (writer.put((int)mi, mv.f, px, bytes)) { mv.frames++; continue; }
       printf("\n  note: ffmpeg stopped taking frames; %s ends here.\n", mv.name.c_str());
-      closeMovie(mv.f); mv.f = nullptr;
+      mv.stopped = true;
     }
   };
 
   std::vector<float> host(n);
   auto writeFrame = [&]() {
-    if (g_noNc) return;
+    if (noNc) return;
     nc.beginRecord(m.t);
     for (int vi : vars) { to_host(host.data(), m.fbuf + (long)vi * n, n); nc.writeField(host.data()); }
     nc.endRecord();
   };
   auto csvRow = [&](const Diag& d) {
+    if (!csv) return;
     fprintf(csv, "%.4f,%.5f,%ld,%.5g,%.5g,%.5g,%.5g,%.5g,%.5g,%.5g,%.5g,%.5g,%.5g,%.0f,%.0f,%.0f,%.0f\n", d.t, d.dt, d.step, d.sfcmax, d.smax, d.zvsfc, d.zvmax,
             d.pmin, d.wmax, d.wmin, d.ke, d.cx / 1000, d.cy / 1000, ter.treesDown(), ter.debrisFlying(), ter.buildingsHit(), ter.buildingsDestroyed());
     fflush(csv);
@@ -559,18 +642,22 @@ static int run(const Params& p, const std::string& outDir, bool interactive) {
   auto rstName = [&](double t) { char b[64]; const int s_ = (int)lround(t); snprintf(b, sizeof b, "_restart_%03dm%02ds.vlr", s_ / 60, s_ % 60); return base + b; };
   double lastRst = -1; std::string lastRstName;
   auto saveRestart = [&]() {
+    if (movOnly) return true;
     const std::string nm = rstName(m.t);
-    if (writeRestart(nm, p, m, ter, needSfc ? &sfc : nullptr)) { lastRst = m.t; lastRstName = nm; return true; }
+    if (writeRestart(nm, set, m, ter, needSfc ? &sfc : nullptr)) { lastRst = m.t; lastRstName = nm; return true; }
     printf("\n  %s Could not write the restart file %s\n", ui::bang(), nm.c_str()); return false;
   };
   auto nextMultiple = [&](double t, double every) { return (floor(t / every + 1e-9) + 1) * every; };
   ui::section("Run");
   printf("  Writing ");
-  if (!g_noNc) printf("%s%s%s\n          ", ui::gray(), ncName.c_str(), ui::rst());
-  printf("%s%s%s\n          %s%s%s\n", ui::gray(), csvName.c_str(), ui::rst(), ui::gray(), nmlName.c_str(), ui::rst());
-  for (auto& mv : movies) printf("          %s%s%s\n", ui::gray(), mv.name.c_str(), ui::rst());
+  if (!noNc) printf("%s%s%s\n          ", ui::gray(), ncName.c_str(), ui::rst());
+  if (!movOnly) printf("%s%s%s\n          %s%s%s\n", ui::gray(), csvName.c_str(), ui::rst(), ui::gray(), nmlName.c_str(), ui::rst());
+  for (size_t i = 0; i < movies.size(); i++) printf("%s%s%s%s\n", movOnly && i == 0 ? "" : "          ", ui::gray(), movies[i].name.c_str(), ui::rst());
+  if (movOnly && movies.empty()) { printf("no movies (see the notes above)\n"); return 1; }
   if (rf) printf("  Continuing from %s at t = %s\n", rf->path.c_str(), fmtTime(tStart).c_str());
-  printf("  Press %sCtrl+C%s to stop early (the files stay valid, and a restart file is written).\n\n", ui::bold(), ui::rst());
+  if (movOnly) printf("  The run is done again from the start to make the movies: the same settings and seed, so the same storm\n"
+                      "  (the time steps land on the movie frames, so details such as the trees knocked down can differ a little).\n");
+  printf("  Press %sCtrl+C%s to stop early (the files stay valid%s).\n\n", ui::bold(), ui::rst(), movOnly ? "" : ", and a restart file is written");
   printf("%s   time (m:s)   dt (s)    step  max wind   max w   min w   min p'   max zeta   steps/s   frame%s\n", ui::accent(), ui::rst());
   printf("%s                                   (m/s)   (m/s)   (m/s)    (hPa)      (1/s)%s\n", ui::gray(), ui::rst());
 
@@ -618,16 +705,18 @@ static int run(const Params& p, const std::string& outDir, bool interactive) {
   if (!m.blown && m.t > lastRst + 1e-6) saveRestart();   // at the end (also when stopped early)
   dsync();
   const double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-  fclose(csv); const int recs = nc.records(); nc.close();
+  if (csv) fclose(csv);
+  const int recs = nc.records(); nc.close();
   printf("\n  %s%s%s%s at t = %s after %ld steps (%.1f s of computing, %.1f steps/s).\n", ui::bold(), g_stop || m.blown ? ui::value() : ui::strong(),
          g_stop ? "Stopped" : (m.blown ? "Ended" : "Finished"), ui::rst(), fmtTime(m.t).c_str(), m.nstep - step0, el, el > 0 ? (m.nstep - step0) / el : 0);
-  if (!g_noNc) printf("  Wrote %d frames to %s\n", recs, ncName.c_str());
+  if (!noNc) printf("  Wrote %d frames to %s\n", recs, ncName.c_str());
   if (p.trees > 0.5) printf("  %s trees knocked down\n", withCommas((long)ter.treesDown()).c_str());
   if (p.city > 0.5) printf("  %s of %s buildings hit, %s destroyed\n", withCommas((long)ter.buildingsHit()).c_str(), withCommas(ter.nBuild).c_str(),
                            withCommas((long)ter.buildingsDestroyed()).c_str());
   if (!lastRstName.empty()) printf("  Restart file: %s\n    continue it with:  VL.exe --restart \"%s\"   (menu: Continue a run)\n", lastRstName.c_str(), lastRstName.c_str());
   if (!movies.empty()) {
     printf("  Finishing the movies...\r"); fflush(stdout);
+    writer.finish();
     for (auto& mv : movies) {
       const int rc = mv.f ? closeMovie(mv.f) : 1;
       printf("  %s %ld frames (%.1f s) to %s\n", rc == 0 ? "Wrote" : "ffmpeg reported a problem; wrote", mv.frames, (double)mv.frames / kMovieFps, mv.name.c_str());
@@ -640,7 +729,7 @@ static int run(const Params& p, const std::string& outDir, bool interactive) {
   sfc.release();
   fr.release();
   ter.release();
-  if (!g_noNc) {
+  if (!noNc) {
 #ifdef _WIN32
   ui::section("View it");
   printf("  To see the fog: double-click %s%s_open_in_visit.bat%s\n", ui::bold(), base.c_str(), ui::rst());
@@ -656,22 +745,52 @@ static int run(const Params& p, const std::string& outDir, bool interactive) {
   return m.blown ? 2 : 0;
 }
 
+// --make-movie: the movies for a finished run (its folder, or the settings file in it). The run is done again
+// from the start with movies on, from the settings saved in its folder (same seed, so the same storm), and
+// only the movies are written, next to the run's other files.
+static int makeMovies(std::string path, const DeviceInfo& dev) {
+  const std::string tag = "_namelist.input";
+  auto isSettings = [&](const std::string& f) { return f.size() > tag.size() && f.compare(f.size() - tag.size(), tag.size(), tag) == 0; };
+  std::error_code ec;
+  if (std::filesystem::is_directory(path, ec)) {
+    std::string found;
+    for (auto& e : std::filesystem::directory_iterator(path, ec)) { const std::string f = e.path().string(); if (isSettings(f)) { found = f; break; } }
+    if (found.empty()) { printf("  %s No *%s file in %s: is it a run folder?\n", ui::bang(), tag.c_str(), path.c_str()); return 1; }
+    path = found;
+  }
+  if (!isSettings(path) || !fileExists(path)) { printf("  %s %s is not a run folder or a run's *%s file\n", ui::bang(), path.c_str(), tag.c_str()); return 1; }
+  Params p; std::string err; std::vector<std::string> warn;
+  if (!readNamelist(path, p, err, warn)) { printf("  %s %s: %s\n", ui::bang(), path.c_str(), err.c_str()); return 1; }
+  for (auto& w : warn) printf("  note (%s): %s\n", path.c_str(), w.c_str());
+  std::string e, names; for (int k : parseMovies(p.movies, e)) names += std::string(names.empty() ? "" : ", ") + movieList()[k].key;
+  ui::section("Movies for " + path.substr(0, path.size() - tag.size()));
+  printf("  %s %s (preset: %s), %g min; movies: %s, a frame every %g s (change movies or movie_frq in that file first if you like)\n",
+         ui::dot(), path.c_str(), p.preset.c_str(), p.timax, names.c_str(), p.movie_frq);
+  if (!gridOk(p)) return 1;
+  if (onGPU() && Model3D::deviceBytes(p) > 0.95 * dev.freeBytes) { printf("  %s Not enough GPU memory for this grid.\n", ui::bang()); return 1; }
+  g_rst = nullptr;
+  return run(p, "", false, path.substr(0, path.size() - tag.size()));
+}
+
 static void usage() {
   printf("VortexLab 3D %s - simplified CM1-style vortex model (%s build)\n\n", VL_VERSION, VL_GPU ? "CUDA" : "CPU/OpenMP");
   printf("  VL.exe                      interactive menu (pick a preset, change settings, run)\n");
   printf("  VL.exe --namelist [file]    run from a namelist file (default: namelist.input)\n");
   printf("  VL.exe --advanced [file]    same as --namelist\n");
   printf("  VL.exe --restart FILE.vlr   continue a run from a restart file, with its settings and a longer timax\n");
+  printf("  VL.exe --make-movie DIR     make the movies for a finished run (its folder): the run is done again with\n");
+  printf("                              movies on, from the settings saved there, and only the .mp4 files are written\n");
   printf("                              (add --namelist [file] to continue with those settings; the grid can't change)\n");
   printf("  Options:  --out DIR     folder for the run folders (default: output); each run gets its own folder in it\n");
   printf("            --no-nc       do not write the NetCDF (.nc) file; the time series, settings and movies are still written\n");
   printf("            --device N    use GPU number N (default 0)\n");
+  printf("            --cpu         run on all CPU cores instead of the GPU (much slower; no GPU needed; 640x360 movies)\n");
   printf("            --help        this text\n\n");
   printf("If the namelist file does not exist, a commented template is written so you can edit it.\n");
 }
 
 int main(int argc, char** argv) {
-  std::string nml, outDir = "output", rstPath; bool useNml = false; int device = 0;
+  std::string nml, outDir = "output", rstPath, movieDir; bool useNml = false; int device = 0;
   ui::init();
   { std::error_code e; g_exeDir = std::filesystem::absolute(argv[0], e).parent_path().string(); }
 #ifdef SIGPIPE
@@ -685,19 +804,27 @@ int main(int argc, char** argv) {
     } else if (a == "--out" && i + 1 < argc) outDir = argv[++i];
     else if (a == "--no-nc") g_noNc = true;
     else if ((a == "--restart" || a == "-r") && i + 1 < argc) rstPath = argv[++i];
+    else if (a == "--make-movie" && i + 1 < argc) movieDir = argv[++i];
     else if (a == "--device" && i + 1 < argc) device = atoi(argv[++i]);
+    else if (a == "--cpu") {
+#if VL_GPU
+      g_cpu = true;
+#endif
+    }
     else if (a == "--help" || a == "-h" || a == "/?") { usage(); return 0; }
     else { fprintf(stderr, "Unknown option '%s'\n\n", a.c_str()); usage(); return 1; }
   }
   const DeviceInfo dev = setupDevice(device);
-  ui::logo(VL_VERSION, VL_GPU ? "CUDA" : "CPU", dev.name, dev.ok);
+  ui::logo(VL_VERSION, onGPU() ? "CUDA" : "CPU", dev.name, dev.ok);
   if (!dev.ok) {
     fprintf(stderr, "\n  %s Cannot run: no NVIDIA GPU was found. Check that the NVIDIA driver is installed and\n"
-                    "    up to date (running nvidia-smi in a terminal should list your card).\n", ui::bang());
+                    "    up to date (running nvidia-smi in a terminal should list your card),\n"
+                    "    or run on the CPU instead:  VL.exe --cpu\n", ui::bang());
     if (argc == 1) ask("\n  Press Enter to exit.");
     return 1;
   }
 
+  if (!movieDir.empty()) return makeMovies(movieDir, dev);
   Params p;
   if (!rstPath.empty()) {   // continue a run: the restart file's settings, or a namelist's
     if (!loadRestart(rstPath, p)) return 1;
@@ -713,9 +840,7 @@ int main(int argc, char** argv) {
     printSummary(p, dev);
     if (!gridOk(p)) return 1;
     if (!timaxOk(p)) { printf("    (continue with:  VL.exe --restart FILE --namelist settings.input  and a larger timax there)\n"); return 1; }
-#if VL_GPU
-    if (Model3D::deviceBytes(p) > 0.95 * dev.freeBytes) { fprintf(stderr, "  %s Not enough GPU memory for this grid.\n", ui::bang()); return 1; }
-#endif
+    if (onGPU() && Model3D::deviceBytes(p) > 0.95 * dev.freeBytes) { fprintf(stderr, "  %s Not enough GPU memory for this grid.\n", ui::bang()); return 1; }
     return run(p, outDir, false);
   }
   if (useNml) {
@@ -731,9 +856,7 @@ int main(int argc, char** argv) {
     for (auto& w : warn) printf("  note (%s): %s\n", nml.c_str(), w.c_str());
     ui::section("Settings from " + nml + "  (preset: " + p.preset + ")");
     printSummary(p, dev);
-#if VL_GPU
-    if (Model3D::deviceBytes(p) > 0.95 * dev.freeBytes) { fprintf(stderr, "  %s Not enough GPU memory for this grid. Lower nx, ny or nz.\n", ui::bang()); return 1; }
-#endif
+    if (onGPU() && Model3D::deviceBytes(p) > 0.95 * dev.freeBytes) { fprintf(stderr, "  %s Not enough GPU memory for this grid. Lower nx, ny or nz.\n", ui::bang()); return 1; }
     if (!gridOk(p)) return 1;
     return run(p, outDir, false);
   }

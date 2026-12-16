@@ -97,6 +97,19 @@ HD inline real sideFace(real* U, real* V, int k, long e, int NX, int NXp, int NY
   e -= NXp; { real& v = V[pl + (long)NYp * NX + e]; v -= d; return v; }
 }
 
+// Inflow turbulence (the cell perturbation method of Munoz-Esparza et al.): the buoyancy is pushed by a
+// steady random amount in blocks of blk x blk cells (and about as tall) in a strip 3 blocks wide along the
+// sides (starting b0 cells in), below ztop; new values every period. Returns -1..1, or 0 outside the strip.
+// The value comes from a hash of the block, the period number and the seed: the same on every machine and
+// after a restart, with no state to keep.
+HD inline real turbBlock(int i, int j, real z, int NXp, int NYp, int b0, int blk, real bz, real ztop, uint32_t period, uint32_t seed) {
+  if (z >= ztop) return 0;
+  int d = i < NXp - 1 - i ? i : NXp - 1 - i; const int dj = j < NYp - 1 - j ? j : NYp - 1 - j; if (dj < d) d = dj;   // cells from the nearest side
+  if (d < b0 || d >= b0 + 3 * blk) return 0;   // open sides: the column and row outside the domain have d < 0
+  const uint32_t h = thash(thash((uint32_t)(i / blk), (uint32_t)(j / blk), (uint32_t)(z / bz)), period, seed);
+  return 2 * (real)hf(h) - 1;
+}
+
 // Seeded PRNG (mulberry32), so a seed gives the same noise on every machine
 struct Mulberry32 {
   uint32_t a;
@@ -214,9 +227,11 @@ struct Model3D {
   // state
   double umove = 0, vmove = 0;   // grid motion over the ground (follow_domain), m/s
   double t = 0, dt = 0, maxU = 0, maxW = 0, maxWr = 0, maxK = 0, dtLimit = 0; long nstep = 0; bool blown = false;
+  uint32_t turbPeriod = 0;   // inflow turbulence: which set of random values is in use (from t)
 
   // memory needed on the device (bytes): model arrays, output buffer, cuFFT work area
-  static double deviceBytes(const Params& q) {
+  static double deviceBytes(const Params& set) {
+    const Params q = withSurface(set);   // no tree cells when the surface is off
     const double c = q.nx * q.ny * q.nz, cw = q.nx * q.ny * (q.nz + 1);
     const double cells = q.trees > 0.5 || q.city > 0.5 ? std::min(16e6, pow(4000 * q.L / 7.0, 2) * std::max(1.0, q.ny / q.nx)) : 0;   // tree cells (the domain and its scenery), 5 bytes each
     const bool op = q.sides < 0.5; const int fx = op ? 2 * ((int)q.nx - 1) : (int)q.nx, fy = op ? 2 * ((int)q.ny - 1) : (int)q.ny;
@@ -600,10 +615,14 @@ struct Model3D {
     const real *KK = K, *BF = bf, *UB = Ub, *VBG = Vbg, *RDC = rdc, *RDW = rdw, *FZ = fogz, *FE = fogev, *EG = edge, *FXY = fogxy;
     const real itau = (real)(1 / p.fog_time), iedge = (real)(dt_ > 0 ? std::min(1.0 / 8, 0.5 / dt_) : 1.0 / 8), iburn = p.fog_mode > 0.5 ? (real)(1 / p.fog_patch_life) : R(0);
     real *SU = su, *SV = sv, *SW = sw, *SB = sb, *ST = st;
+    // inflow turbulence: the push (m/s3) that adds up to +-turb_amp in a block over one period; it starts where the wrap sides' edge zone ends
+    const real tpush = (real)(G_ / TH0 * p.turb_amp / p.turb_time), tbz = (real)(p.turb_block * dx), tztop = (real)(0.5 * H);
+    const int tblk = (int)p.turb_block, tb0 = open ? 0 : (int)ceil(p.edge * std::min(Lx, Ly) / dx - 0.5), NXp_ = NXp, NYp_ = NYp;
+    const uint32_t tper = turbPeriod, tseed = (uint32_t)llround(p.seed) * 0x9e3779b9u ^ 0x7a3b1c5du;
     const real *CDA = canopy ? cda : nullptr, *CAZ = caz, *CDB = bldg ? cdb : nullptr, *CBH = cbh, *ZCN = zcen;
     const real rlim = dt_ > 0 ? (real)(0.8 / dt_) : R(1e30);   // canopy drag can't more than stop the wind in a step
     // ---- u (west face), v (south face), scalars (center) ----
-    pfor3(NX, NY, NZ, LAMBDA(int i, int j, int k, long idx) {
+    pfor3_big(NX, NY, NZ, LAMBDA(int i, int j, int k, long idx) {
       const long rem = idx - k * nh_; (void)rem;
       const long pl = k * nh_, r = pl + (long)j * NX_, rp = pl + (long)(wrp(j + 1, pY)) * NX_, rm = pl + (long)(wrp(j - 1, pY)) * NX_;
       const int iw = wrp(i - 1, pX), ie = wrp(i + 1, pX);
@@ -672,7 +691,10 @@ struct Model3D {
           const real qUp = k < NZ_ - 1 ? q[idx + nh_] : q0, qDn = k > 0 ? q[idx - nh_] : q0;
           real ss = KK[idx] * iPr * (lapHf(q + pl, j, i, NX_, pX, pY, idx2) + ((qUp - q0) * izu - (q0 - qDn) * izd) * izc);
           if (k6 != 0) ss += k6 * (h6f(q + pl, j, i, NX_, pX, pY) + hyperZ(q, idx, nh_, k, NZ_ - 1));
-          if (sc == 0) ss -= (rdk + EG[rem] * iedge) * q0;
+          if (sc == 0) {
+            ss -= (rdk + EG[rem] * iedge) * q0;
+            if (tpush != 0) ss += tpush * turbBlock(i, j, ZCN[k], NXp_, NYp_, tb0, tblk, tbz, tztop, tper, tseed);
+          }
           else { const real e = EG[rem]; ss += FZ[k] * FXY[rem] * (1 - q0) * itau - (e * iedge + FE[k] + iburn) * q0; }   // fog forming, edge removal, evaporation aloft, burn-off
           sa[idx] = ss;
         }
@@ -748,6 +770,7 @@ struct Model3D {
   void step() {
     updateFogSources(t, false);
     dt = computeDt();
+    turbPeriod = (uint32_t)floor(t / p.turb_time);
     // RK3 (Wicker-Skamarock): q1 = q + dt/3 T(q), q2 = q + dt/2 T(q1), q = q + dt T(q2)
     stage(u, v, w, b, tr, dt, true, false, dt / 3, u1, v1, w1, b1, tr1, false);    applySides(u1, v1, w1, b1, tr1); project(u1, v1, w1, dt / 3);
     stage(u1, v1, w1, b1, tr1, dt, false, false, dt / 2, u2, v2, w2, b2, tr2, false); applySides(u2, v2, w2, b2, tr2); project(u2, v2, w2, dt / 2);

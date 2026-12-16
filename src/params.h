@@ -33,12 +33,14 @@ struct Params {
   double vtype = 0, vmax = 40, rmax = 0.3;
   // warm bubble & noise
   double bub_dt = 0, bub_rh = 1, bub_rv = 1, bub_zc = 1, pert = 0.3, seed = 1;
+  // inflow turbulence
+  double turb_amp = 0, turb_block = 8, turb_time = 20;
   // ground fog
   double sides = 0, edge = 0.1;
   double fog_mode = 1, fog_patches = 8, fog_patch_size = 0.2, fog_patch_life = 180;
   double fog_depth = 0.03, fog_time = 60, fog_top = 1.2;
-  // terrain
-  double ground = 0, trees = 1, tree_layout = 0, tree_cover = 0.5, tree_patch_size = 0.4, tree_height = 18;
+  // terrain (surface: the master switch for all of it, see withSurface())
+  double surface = 1, ground = 0, trees = 1, tree_layout = 0, tree_cover = 0.5, tree_patch_size = 0.4, tree_height = 18;
   double damage_delay = 60, tree_break = 20, tree_gusts = 1, tree_drag = 0.04, tree_debris = 8;
   double city = 0, town_spacing = 2.5, city_break = 22, city_debris = 12, power_flashes = 0;
   // output
@@ -117,6 +119,10 @@ inline const std::vector<ParamDef>& paramDefs() {
     { "pert", "Warm bubble & noise", "Random theta noise (breaks symmetry)", "irandp/ptpert", "K", P_REAL, &Params::pert, 0, 10, {} },
     { "seed", "Warm bubble & noise", "Random seed", "", "", P_INT, &Params::seed, 1, 1e9, {} },
 
+    { "turb_amp", "Inflow turbulence", "Random theta pushes in blocks along the sides, renewed every turb_time, so the air flowing in turns turbulent (0 = off; about 0.5 K for 10 m/s inflow, 2 K for 20 m/s; works best with sgs = 'smag')", "", "K", P_REAL, &Params::turb_amp, 0, 10, {} },
+    { "turb_block", "Inflow turbulence", "Block size in grid cells (as tall as wide); the strip along each side is 3 blocks wide and reaches half the domain depth", "", "", P_INT, &Params::turb_block, 2, 64, {} },
+    { "turb_time", "Inflow turbulence", "New random values this often: about the time the inflow takes to cross one block", "", "s", P_REAL, &Params::turb_time, 1, 100000, {} },
+
     { "fog_mode", "Ground fog", "Fog on the ground", "", "", P_CHOICE, &Params::fog_mode, 0, 1,
       { { "layer", "Constant layer everywhere" }, { "patches", "Random patches that appear, drift and fade" } } },
     { "fog_patches", "Ground fog", "Number of fog patches at a time (patches mode)", "", "", P_INT, &Params::fog_patches, 1, 200, {} },
@@ -126,6 +132,8 @@ inline const std::vector<ParamDef>& paramDefs() {
     { "fog_time", "Ground fog", "Time for the fog to build up where it forms (smaller = thicker)", "", "s", P_REAL, &Params::fog_time, 1, 100000, {} },
     { "fog_top", "Ground fog", "Lifted fog evaporates above this height (0 = never)", "", "km", P_REAL, &Params::fog_top, 0, 50, {} },
 
+    { "surface", "Terrain", "All the terrain at once: off leaves out the trees and towns (and their damage, debris, dust and power lines) but keeps their settings for when it is on again", "", "", P_CHOICE, &Params::surface, 0, 1,
+      { { "off", "No trees or towns, whatever the settings below say" }, { "on", "Trees and towns as the settings below say" } } },
     { "ground", "Terrain", "Ground surface in the fog movie", "", "", P_CHOICE, &Params::ground, 0, 2,
       { { "grass", "Countryside under a stormy sky: farm fields, roads, rivers and ponds" }, { "grid", "Dark ground with a 250 m grid" },
         { "plain", "Plain grass under a stormy sky" } } },
@@ -159,6 +167,9 @@ inline const std::vector<ParamDef>& paramDefs() {
   };
   return d;
 }
+// The settings a run uses: surface = 'off' leaves out the trees and towns. Only the run sees this copy;
+// the settings themselves (menu, namelist, restart file) keep trees and city as they are.
+inline Params withSurface(Params p) { if (p.surface < 0.5) { p.trees = 0; p.city = 0; } return p; }
 inline const ParamDef* findParam(const std::string& key) {
   for (auto& p : paramDefs()) { std::string a = p.key, b = key; std::transform(a.begin(), a.end(), a.begin(), ::tolower); std::transform(b.begin(), b.end(), b.begin(), ::tolower); std::replace(b.begin(), b.end(), '-', '_'); if (a == b) return &p; }
   return nullptr;
